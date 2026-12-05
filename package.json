@@ -1,0 +1,15 @@
+{
+  "name": "solv3r-depthpro2-webgpu",
+  "version": "0.1.0",
+  "private": true,
+  "description": "In-browser WebGPU Solv3R + Apple Depth Pro 2 S multi-view metric 3D reconstruction prototype",
+  "type": "module",
+  "scripts": {
+    "serve": "node web/server.js",
+    "verify": "node scripts/verify_webgpu_browser.mjs"
+  },
+  "dependencies": {
+    "onnxruntime-web": "^1.21.0",
+    "three": "^0.172.0"
+  }
+}

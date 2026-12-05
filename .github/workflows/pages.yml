@@ -1,0 +1,44 @@
+name: Deploy Solv3R WebGPU App to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Stage static _pages bundle
+        run: |
+          rm -rf _pages
+          mkdir -p _pages/workers _pages/vendor/litertjs _pages/skills/solv3r-moge-dp2-webgpu _pages/sample_frames
+          cp web/index.html web/app.js web/model_registry.js web/moge3_geometry.js _pages/
+          cp web/workers/*.js _pages/workers/
+          cp web/vendor/litertjs/litert_bundle.mjs _pages/vendor/litertjs/
+          cp web/skills/solv3r-moge-dp2-webgpu/SKILL.md _pages/skills/solv3r-moge-dp2-webgpu/
+          cp web/sample_frames/* _pages/sample_frames/
+          cp LICENSE_NOTICES.md LICENSE_APPLE_CODE.txt LICENSE_APPLE_ML_RESEARCH.txt _pages/
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _pages
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

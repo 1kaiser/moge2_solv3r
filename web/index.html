@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
+  <link rel="alternate" type="text/markdown" href="./skills/solv3r-moge-dp2-webgpu/SKILL.md" title="Agent Skill (agentskills.io)" />
+  <title>Solv3R + MoGe-2 / MoGe-3 &amp; Depth Pro 2 S — WebGPU vs. COLMAP GT</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.172.0/build/three.module.min.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.172.0/examples/jsm/",
+        "onnxruntime-web/webgpu": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.mjs"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: grid;
+      grid-template-rows: 50px 1fr;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 18px;
+      background: #0f172a;
+      border-bottom: 1px solid var(--border);
+      gap: 10px;
+      min-height: 50px;
+    }
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .title { font-weight: 700; font-size: 14.5px; letter-spacing: 0.01em; }
+    .badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+    .badge.warn { color: var(--warn); border-color: #78350f; }
+    .badge.ok { color: var(--ok); border-color: #14532d; }
+    .main {
+      display: grid;
+      grid-template-columns: 420px 1fr;
+      min-height: 0;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+    }
+    .card {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+    }
+    .card h3 {
+      margin: 0 0 6px 0;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .controls { display: flex; flex-wrap: wrap; gap: 5px; }
+    button, label.file-btn {
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #ffffff; }
+    button.active { background: #6d28d9; border-color: #a78bfa; color: #ffffff; }
+    button.overlay-on { background: #065f46; border-color: #10b981; color: #ffffff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    a.btn-link {
+      display: inline-block;
+      background: #1e293b;
+      color: var(--accent);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    select, input.text-in {
+      background: #020617;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 4px 6px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .row-compact {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+      margin-bottom: 5px;
+    }
+    .row-compact:last-child { margin-bottom: 0; }
+    #downloadProgress {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.2px;
+      color: var(--muted);
+      margin-top: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .frames-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+    .frame-tile {
+      position: relative;
+      border-radius: 5px;
+      overflow: hidden;
+      border: 1px solid #334155;
+      background: #020617;
+    }
+    .frame-tile img, .frame-tile canvas {
+      display: block;
+      width: 100%;
+      height: 48px;
+      object-fit: cover;
+    }
+    .frame-cap {
+      position: absolute;
+      bottom: 2px;
+      left: 3px;
+      font-size: 9px;
+      font-family: ui-monospace, monospace;
+      background: rgba(2, 6, 23, 0.82);
+      padding: 1px 4px;
+      border-radius: 3px;
+    }
+    table.metrics {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 10.8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    table.metrics td { padding: 2.5px 0; border-bottom: 1px solid #1e293b; }
+    table.metrics td:last-child { text-align: right; color: #f8fafc; font-weight: 600; }
+    #logBox {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.2px;
+      line-height: 1.32;
+      color: #cbd5e1;
+      max-height: 115px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .stage {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      background: radial-gradient(circle at center, #ffffff 0%, #f1f5f9 100%);
+    }
+    #sceneCanvas { width: 100%; height: 100%; display: block; }
+    .viewport-hud {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      background: rgba(15, 23, 42, 0.88);
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 11.5px;
+      font-family: ui-monospace, monospace;
+      pointer-events: none;
+      max-width: calc(100% - 24px);
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 2000;
+      background: rgba(2, 6, 23, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-dialog {
+      width: min(720px, 100%);
+      max-height: 86vh;
+      overflow-y: auto;
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 16px 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 10px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-header h2 { margin: 0; font-size: 15px; }
+    .modal-dialog h4 {
+      margin: 12px 0 6px;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .modal-dialog ul { margin: 4px 0 8px 18px; padding: 0; }
+    .modal-dialog li { margin-bottom: 6px; }
+    .modal-dialog a { color: var(--accent); text-decoration: none; }
+    .modal-dialog a:hover { text-decoration: underline; }
+    .notice-box {
+      background: #111827;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-top: 8px;
+      font-size: 12px;
+    }
+    @media (max-width: 900px) {
+      body {
+        height: auto;
+        min-height: 100vh;
+        grid-template-rows: auto 1fr;
+        overflow-y: auto;
+        overflow-x: hidden;
+      }
+      .main {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto minmax(340px, 55vh);
+      }
+      aside {
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        overflow-y: visible;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">Solv3R + MoGe-2 / MoGe-3 &amp; Depth Pro 2 S — Client-Side WebGPU</div>
+    <div class="header-actions">
+      <a class="btn-link" href="https://1kaiser.github.io/" title="Back to 1kaiser.github.io">&larr; 1kaiser.github.io</a>
+      <button id="refsBtn" type="button" title="References, upstream citations &amp; licenses">References</button>
+      <a id="downloadSkillBtn" class="btn-link" href="./skills/solv3r-moge-dp2-webgpu/SKILL.md" download="SKILL.md" title="Download agentskills.io SKILL.md for AI Agents">Download SKILL.md</a>
+      <span id="adapterBadge" class="badge">Probing WebGPU...</span>
+      <span id="statusBadge" class="badge">Idle</span>
+    </div>
+  </header>
+
+  <div class="main">
+    <aside>
+      <div class="card">
+        <h3>Runtime Backend, Model Host &amp; Mode</h3>
+        <div class="row-compact">
+          <select id="backendSelect" title="Solv3R + MoGe-2 inference runtime" style="flex:1;">
+            <option value="onnx">ONNX WebGPU (FP16)</option>
+            <option value="litert">LiteRT WebGPU (Compact INT8)</option>
+          </select>
+          <select id="modelSourceSelect" title="Model weights source" style="flex:0.9;">
+            <option value="local">Local (./models/)</option>
+            <option value="hf">Hugging Face Hub</option>
+          </select>
+        </div>
+        <div class="row-compact">
+          <select id="pipelineModeSelect" title="Models to execute" style="flex:1;">
+            <option value="all">All (MoGe-2 + MoGe-3 + DP2-S)</option>
+            <option value="moge2">MoGe-2 + Solv3R (Compact)</option>
+            <option value="moge3">MoGe-3 + Solv3R</option>
+            <option value="both">MoGe-2 + DP2-S + Solv3R</option>
+          </select>
+        </div>
+        <div class="row-compact">
+          <input id="hfRepoInput" class="text-in" type="text" value="1kaiser/solv3r-moge-depthpro2-webgpu" style="flex:1;" title="Hugging Face Repo (owner/repo)" />
+          <button id="clearCacheBtn" title="Clear browser Cache API weights">Clear Cache</button>
+        </div>
+        <div id="downloadProgress">Cache idle.</div>
+      </div>
+
+      <div class="card">
+        <h3>Pipeline &amp; Ground-Truth Controls</h3>
+        <div class="controls">
+          <button id="runBtn" class="primary">Run WebGPU</button>
+          <label class="file-btn">
+            Load 4 Images
+            <input id="fileInput" type="file" accept="image/*" multiple style="display:none;" />
+          </label>
+          <button id="modeMogeBtn" class="active" disabled>MoGe-2 + Solv3R</button>
+          <button id="modeColmapMogeBtn" disabled>MoGe-2 + COLMAP GT</button>
+          <button id="modeMogeNormalsBtn" disabled>MoGe-2 Normals</button>
+          <button id="modeMoge3Btn" disabled>MoGe-3 + Solv3R</button>
+          <button id="modeColmapMoge3Btn" disabled>MoGe-3 + COLMAP GT</button>
+          <button id="modeMoge3NormalsBtn" disabled>MoGe-3 Normals</button>
+          <button id="modeDp2Btn" disabled>DP2-S + Solv3R</button>
+          <button id="modeSolvBtn" disabled>Solv3R Raw</button>
+          <button id="toggleColmapOverlayBtn" class="overlay-on" disabled>COLMAP GT Overlay</button>
+          <button id="exportPlyBtn" disabled>Export PLY</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>4 Input Frames, Normals &amp; Metric Depth</h3>
+        <div class="frames-grid" id="framesGrid"></div>
+      </div>
+
+      <div class="card">
+        <h3>WebGPU Parity, Alignment &amp; COLMAP GT Audit</h3>
+        <table class="metrics" id="metricsTable">
+          <tbody>
+            <tr><td>WebGPU Backend</td><td id="mEp">—</td></tr>
+            <tr><td>WebGPU vs CPU Parity</td><td id="mParity">—</td></tr>
+            <tr><td>Solv3R vs COLMAP GT</td><td id="mColmapPose">—</td></tr>
+            <tr><td>MoGe-2 Cross-View A-&gt;B-&gt;C</td><td id="mMogeRes">—</td></tr>
+            <tr><td>MoGe-3 Cross-View A-&gt;B-&gt;C</td><td id="mMoge3Res">—</td></tr>
+            <tr><td>DP2-S Cross-View A-&gt;B-&gt;C</td><td id="mDp2Res">—</td></tr>
+            <tr><td>Fused vs COLMAP SfM Med</td><td id="mColmapSfm">—</td></tr>
+            <tr><td>Timing (Solv / M2 / M3 / DP2)</td><td id="mTiming">—</td></tr>
+            <tr><td>3D Points (M2 / M3 / DP2)</td><td id="mPts">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card" style="flex:1;">
+        <h3>Execution Log</h3>
+        <div id="logBox">Ready.</div>
+      </div>
+    </aside>
+
+    <div class="stage">
+      <canvas id="sceneCanvas"></canvas>
+      <div class="viewport-hud" id="viewportHud">Waiting for WebGPU reconstruction...</div>
+    </div>
+  </div>
+
+  <div id="refsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="refsModalTitle" aria-hidden="true">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="refsModalTitle">References &amp; Upstream Licenses</h2>
+        <button id="refsCloseBtn" type="button" aria-label="Close references modal">&times;</button>
+      </div>
+      <p>
+        Client-side 4-view metric 3D reconstruction running directly on browser <strong>WebGPU</strong> via dual interchangeable runtimes:
+        <strong>Compact All-LiteRT INT8</strong> (<code>@litertjs/core@2.6.0</code> Web Workers, 164.22 MB for Solv3R + MoGe-2) and
+        <strong>ONNX WebGPU FP16</strong> (<code>onnxruntime-web@1.21.0</code>). Weights stream from
+        <a href="https://huggingface.co/1kaiser/solv3r-moge-depthpro2-webgpu" target="_blank" rel="noopener">Hugging Face Hub</a>
+        into persistent browser Cache API storage.
+      </p>
+      <h4>Models &amp; Citations</h4>
+      <ul>
+        <li>
+          <strong>Solv3R</strong> (<a href="https://github.com/ubc-vision/solv3r" target="_blank" rel="noopener"><code>ubc-vision/solv3r</code></a>): Multi-view pose and geometry solver exported to fixed <code>378x504</code> encoder, loop step, and decoder graphs (Apache-2.0 source code; Non-Commercial Research pretrained weights).
+        </li>
+        <li>
+          <strong>MoGe-2 &amp; MoGe-3</strong> — Wang et al., <em>MoGe: Unlocking Accurate Monocular Geometry Estimation</em>
+          (<a href="https://huggingface.co/Ruicheng/moge-2-vits-normal" target="_blank" rel="noopener"><code>Ruicheng/moge-2-vits-normal</code></a>,
+          <a href="https://huggingface.co/Ruicheng/moge-3-vitl" target="_blank" rel="noopener"><code>Ruicheng/moge-3-vitl</code></a>, MIT License): Monocular coordinates, normals, metric scale, plus 4-shard Stage-1 INT8 &amp; distilled Stage-2 FP16 refiner.
+        </li>
+        <li>
+          <strong>Apple Depth Pro 2 S</strong> (<a href="https://github.com/apple/ml-depth-pro-2" target="_blank" rel="noopener"><code>apple/ml-depth-pro-2</code></a>): Exported at <code>288x384</code> for vertical FOV and inverse metric depth in WebGPU FP16.
+        </li>
+        <li>
+          <strong>Runtimes, Reference SfM &amp; Source</strong>:
+          <a href="https://onnxruntime.ai/" target="_blank" rel="noopener">ONNX Runtime Web</a>,
+          <a href="https://www.npmjs.com/package/@litertjs/core" target="_blank" rel="noopener">@litertjs/core</a>,
+          <a href="https://threejs.org/" target="_blank" rel="noopener">Three.js</a>,
+          <a href="https://colmap.github.io/" target="_blank" rel="noopener">COLMAP</a> (4-view Maa Durga Pandal ground-truth audit),
+          <a href="https://github.com/1kaiser/solv3r-webgpu" target="_blank" rel="noopener">GitHub Repository</a>, and
+          <a href="./skills/solv3r-moge-dp2-webgpu/SKILL.md" target="_blank" rel="noopener"><code>agentskills.io</code> SKILL.md</a>.
+        </li>
+      </ul>
+      <div class="notice-box">
+        <strong>Research-Use-Only License Notice:</strong> Upstream Solv3R and Apple Depth Pro 2 S weights are restricted strictly to non-commercial Research Purposes.
+        Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement.
+        Full texts: <a href="./LICENSE_NOTICES.md" target="_blank" rel="noopener">LICENSE_NOTICES.md</a> &middot;
+        <a href="./LICENSE_APPLE_ML_RESEARCH.txt" target="_blank" rel="noopener">LICENSE_APPLE_ML_RESEARCH.txt</a> &middot;
+        <a href="./LICENSE_APPLE_CODE.txt" target="_blank" rel="noopener">LICENSE_APPLE_CODE.txt</a>.
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
