@@ -1,21 +1,3 @@
-export function rawCoordAndDeltaToAffinePoints(rawCoord, deltaLogz = null, H = 480, W = 640) {
-  const nPix = H * W;
-  if (!rawCoord || rawCoord.length < nPix * 3) {
-    throw new Error(`rawCoord length invalid: expected >= ${nPix * 3}, got ${rawCoord ? rawCoord.length : 0}`);
-  }
-  const pts = new Float32Array(nPix * 3);
-  for (let i = 0; i < nPix; i++) {
-    const base = 3 * i;
-    const dLog = deltaLogz ? deltaLogz[i] : 0.0;
-    const logZ = rawCoord[base + 2] + (Number.isFinite(dLog) ? dLog : 0.0);
-    const z = Math.exp(Math.min(logZ, 15.0));
-    pts[base] = rawCoord[base] * z;
-    pts[base + 1] = rawCoord[base + 1] * z;
-    pts[base + 2] = z;
-  }
-  return pts;
-}
-
 export function unitVectorNormDeviation(vec3Array, stride = 4) {
   const nVec = Math.floor(vec3Array.length / 3);
   if (nVec === 0) return Infinity;
@@ -34,7 +16,7 @@ export function unitVectorNormDeviation(vec3Array, stride = 4) {
   return count > 0 ? sumDev / count : Infinity;
 }
 
-function disambiguateVec3PairAndMask(arrays, H, W, label) {
+export function disambiguateMoGe2Outputs(arrays, H = 480, W = 640) {
   const nPix = H * W;
   const vec3Idx = [];
   let idxMask = -1;
@@ -46,43 +28,27 @@ function disambiguateVec3PairAndMask(arrays, H, W, label) {
     else if (len === 1) idxScalar = i;
   }
   if (vec3Idx.length !== 2 || idxMask < 0) {
-    throw new Error(`Unexpected ${label} output lengths: ${arrays.map((a) => (a ? a.length : 0)).join(",")}`);
+    throw new Error(`Unexpected moge2 output lengths: ${arrays.map((a) => (a ? a.length : 0)).join(",")}`);
+  }
+  if (idxScalar < 0) {
+    throw new Error(`Missing metric_scale scalar in moge2 outputs: ${arrays.map((a) => (a ? a.length : 0)).join(",")}`);
   }
   const dev0 = unitVectorNormDeviation(arrays[vec3Idx[0]], 4);
   const dev1 = unitVectorNormDeviation(arrays[vec3Idx[1]], 4);
   const idxNrm = dev0 <= dev1 ? vec3Idx[0] : vec3Idx[1];
-  const idxVec = dev0 <= dev1 ? vec3Idx[1] : vec3Idx[0];
+  const idxPts = dev0 <= dev1 ? vec3Idx[1] : vec3Idx[0];
   const normalDev = Math.min(dev0, dev1);
-  const coordDev = Math.max(dev0, dev1);
-  if (!(normalDev < 0.05 && coordDev > 0.05)) {
-    throw new Error(`Failed to disambiguate ${label} normal vs coord: normalDev=${normalDev.toFixed(5)}, coordDev=${coordDev.toFixed(5)}`);
-  }
-  return { idxVec, idxNrm, idxMask, idxScalar, normalDev, coordDev };
-}
-
-export function disambiguateS3Outputs(arrays, H = 480, W = 640) {
-  const res = disambiguateVec3PairAndMask(arrays, H, W, "s3");
-  return {
-    idxRc: res.idxVec,
-    idxNrm: res.idxNrm,
-    idxMask: res.idxMask,
-    normalDev: res.normalDev,
-    rawCoordDev: res.coordDev,
-  };
-}
-
-export function disambiguateMoGe2Outputs(arrays, H = 480, W = 640) {
-  const res = disambiguateVec3PairAndMask(arrays, H, W, "moge2");
-  if (res.idxScalar < 0) {
-    throw new Error(`Missing metric_scale scalar in moge2 outputs: ${arrays.map((a) => (a ? a.length : 0)).join(",")}`);
+  const pointsDev = Math.max(dev0, dev1);
+  if (!(normalDev < 0.05 && pointsDev > 0.05)) {
+    throw new Error(`Failed to disambiguate moge2 normal vs coord: normalDev=${normalDev.toFixed(5)}, coordDev=${pointsDev.toFixed(5)}`);
   }
   return {
-    idxPts: res.idxVec,
-    idxNrm: res.idxNrm,
-    idxMask: res.idxMask,
-    idxScale: res.idxScalar,
-    normalDev: res.normalDev,
-    pointsDev: res.coordDev,
+    idxPts,
+    idxNrm,
+    idxMask,
+    idxScale: idxScalar,
+    normalDev,
+    pointsDev,
   };
 }
 

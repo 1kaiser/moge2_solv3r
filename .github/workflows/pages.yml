@@ -26,13 +26,13 @@ jobs:
       - name: Stage static _pages bundle
         run: |
           rm -rf _pages
-          mkdir -p _pages/workers _pages/vendor/litertjs _pages/skills/solv3r-moge-dp2-webgpu _pages/sample_frames
-          cp web/index.html web/app.js web/model_registry.js web/moge3_geometry.js _pages/
-          cp web/workers/*.js _pages/workers/
+          mkdir -p _pages/workers _pages/vendor/litertjs _pages/skills/solv3r-moge2-webgpu _pages/sample_frames
+          cp web/index.html web/app.js web/model_registry.js web/geometry_utils.js _pages/
+          cp web/workers/solv3r_moge2_litert_worker.js _pages/workers/
           cp web/vendor/litertjs/litert_bundle.mjs _pages/vendor/litertjs/
-          cp web/skills/solv3r-moge-dp2-webgpu/SKILL.md _pages/skills/solv3r-moge-dp2-webgpu/
+          cp web/skills/solv3r-moge2-webgpu/SKILL.md _pages/skills/solv3r-moge2-webgpu/
           cp web/sample_frames/* _pages/sample_frames/
-          cp LICENSE_NOTICES.md LICENSE_APPLE_CODE.txt LICENSE_APPLE_ML_RESEARCH.txt _pages/
+          cp LICENSE_NOTICES.md _pages/
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload Pages artifact

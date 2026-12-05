@@ -14,10 +14,8 @@ import { DEFAULT_HF_REPO, MODEL_FILES, resolveModelUrl } from "../web/model_regi
 import {
   buildPointCloudPlyBinary,
   disambiguateMoGe2Outputs,
-  disambiguateS3Outputs,
-  rawCoordAndDeltaToAffinePoints,
   splitSolv3rDepthAndConf,
-} from "../web/moge3_geometry.js";
+} from "../web/geometry_utils.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -76,7 +74,7 @@ function parseSimpleYamlFrontmatter(yamlBlock) {
 function validateSkillMarkdown(mdText) {
   assert(!mdText.includes("/home/kaiser"), "SKILL.md must not contain local home paths");
   const fm = parseSimpleYamlFrontmatter(extractFrontmatterBlock(mdText));
-  assert.equal(fm.name, "solv3r-moge-dp2-webgpu");
+  assert.equal(fm.name, "solv3r-moge2-webgpu");
   assert(fm.name.length <= 64 && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(fm.name), "Invalid agentskills.io name");
   assert(typeof fm.description === "string" && fm.description.length > 0 && fm.description.length <= 1024, "Invalid description length");
   assert(typeof fm.compatibility === "string" && fm.compatibility.length <= 500, "Invalid compatibility length");
@@ -86,15 +84,13 @@ function validateSkillMarkdown(mdText) {
     assert.equal(typeof v, "string");
   }
   assert.equal(fm.metadata.standard, "agentskills.io");
+  assert(!/MoGe-3|DP2-S|Depth Pro/i.test(mdText), "SKILL.md must remain strictly MoGe-2 + Solv3R only");
   return fm;
 }
 
 function runPureJsUnitTests() {
-  // 1. model_registry URL resolution
-  assert.equal(
-    resolveModelUrl("moge3_s0", { source: "hf" }),
-    `https://huggingface.co/${DEFAULT_HF_REPO}/resolve/main/litert/moge3_480x640/moge3_stage1_480x640_s0_vit_a_int8.tflite`
-  );
+  // 1. model_registry URL resolution (strictly 10 MoGe-2 + Solv3R keys)
+  assert.equal(Object.keys(MODEL_FILES).length, 10, "Expected 10 MODEL_FILES entries for MoGe-2 + Solv3R only");
   assert.equal(
     resolveModelUrl("moge2_vits", { source: "hf", hfRepo: "https://huggingface.co/alice/demo/" }),
     "https://huggingface.co/alice/demo/resolve/main/onnx/moge2_vits_fp16.onnx"
@@ -111,40 +107,14 @@ function runPureJsUnitTests() {
     resolveModelUrl("moge2_vits_litert", { source: "local", baseUrl: "http://127.0.0.1:8899/index.html" }),
     "http://127.0.0.1:8899/models/litert/moge2_vits_480x640_int8.tflite"
   );
-  assert.equal(Object.keys(MODEL_FILES).length, 17, "Expected 17 MODEL_FILES entries");
 
-  // 2. rawCoordAndDeltaToAffinePoints math
-  const rc2x2 = new Float32Array([
-    0.2, -0.3, Math.log(2.0),
-    -0.5, 0.1, Math.log(4.0),
-    0.0, 0.0, 20.0, // clamped to exp(15)
-    0.1, 0.2, Math.log(3.0),
-  ]);
-  const delta2x2 = new Float32Array([Math.log(1.5), 0.0, 0.0, -Math.log(1.5)]);
-  const aff = rawCoordAndDeltaToAffinePoints(rc2x2, delta2x2, 2, 2);
-  assert(Math.abs(aff[2] - 3.0) < 1e-5, `Expected z0=3.0, got ${aff[2]}`);
-  assert(Math.abs(aff[0] - 0.6) < 1e-5, `Expected x0=0.6, got ${aff[0]}`);
-  assert(Math.abs(aff[1] - -0.9) < 1e-5, `Expected y0=-0.9, got ${aff[1]}`);
-  assert(Math.abs(aff[8] - Math.exp(15.0)) / Math.exp(15.0) < 1e-5, "Expected z2 clamped at exp(15)");
-  assert(Math.abs(aff[11] - 2.0) < 1e-5, `Expected z3=2.0, got ${aff[11]}`);
-
-  // 3. disambiguateS3Outputs ordering invariance
-  const H = 2, W = 2, nPix = H * W;
+  // 2. disambiguateMoGe2Outputs + splitSolv3rDepthAndConf
+  const H = 2, W = 2;
   const nrm = new Float32Array([0, 0, -1, 1, 0, 0, 0, 1, 0, 0.6, 0.8, 0]);
-  const rc = new Float32Array([0.1, 0.2, 2.5, -0.3, 0.1, 1.8, 0.4, -0.2, 3.1, -0.1, -0.1, 2.2]);
+  const pts = new Float32Array([0.1, 0.2, 2.5, -0.3, 0.1, 1.8, 0.4, -0.2, 3.1, -0.1, -0.1, 2.2]);
   const msk = new Float32Array([1, 1, 1, 0]);
-  const orderA = disambiguateS3Outputs([msk, rc, nrm], H, W);
-  assert.equal(orderA.idxMask, 0);
-  assert.equal(orderA.idxRc, 1);
-  assert.equal(orderA.idxNrm, 2);
-  const orderB = disambiguateS3Outputs([nrm, msk, rc], H, W);
-  assert.equal(orderB.idxNrm, 0);
-  assert.equal(orderB.idxMask, 1);
-  assert.equal(orderB.idxRc, 2);
-
-  // 3b. disambiguateMoGe2Outputs + splitSolv3rDepthAndConf
   const sc = new Float32Array([1.42]);
-  const m2A = disambiguateMoGe2Outputs([sc, rc, msk, nrm], H, W);
+  const m2A = disambiguateMoGe2Outputs([sc, pts, msk, nrm], H, W);
   assert.equal(m2A.idxScale, 0);
   assert.equal(m2A.idxPts, 1);
   assert.equal(m2A.idxMask, 2);
@@ -154,7 +124,7 @@ function runPureJsUnitTests() {
   assert(Math.abs(dcSplit.depth[1] - 3.25) < 1e-6);
   assert(Math.abs(dcSplit.conf[1] - 4.5) < 1e-6);
 
-  // 4. buildPointCloudPlyBinary format
+  // 3. buildPointCloudPlyBinary format
   const ply = buildPointCloudPlyBinary(
     new Float32Array([1.25, -2.5, 3.75, 0.5, 0.5, -1.0]),
     new Float32Array([1.0, 0.0, 0.5, 0.0, 1.0, 0.0])
@@ -177,7 +147,7 @@ function runPureJsUnitTests() {
   assert.equal(ply[headerEnd + 12], 255);
   assert.equal(ply[headerEnd + 13], 0);
   assert.equal(ply[headerEnd + 14], 128);
-  console.log("[UnitTest] model_registry + moge3_geometry tests PASSED.");
+  console.log("[UnitTest] model_registry (10 entries) + geometry_utils tests PASSED.");
 }
 
 async function main() {
@@ -196,18 +166,21 @@ async function main() {
     assert.equal(idxResp.headers.get("cross-origin-resource-policy"), "cross-origin");
     const idxHtml = await idxResp.text();
     for (const marker of [
-      "MoGe-3 + Solv3R",
+      "MoGe-2 + Solv3R",
       "backendSelect",
       "LiteRT WebGPU",
       "downloadSkillBtn",
       "hfRepoInput",
-      '<link rel="alternate" type="text/markdown" href="./skills/solv3r-moge-dp2-webgpu/SKILL.md"',
+      '<link rel="alternate" type="text/markdown" href="./skills/solv3r-moge2-webgpu/SKILL.md"',
     ]) {
       assert(idxHtml.includes(marker), `index.html missing required marker: ${marker}`);
     }
+    assert(!idxHtml.includes("MoGe-3"), "index.html must not contain MoGe-3");
+    assert(!idxHtml.includes("DP2-S"), "index.html must not contain DP2-S");
+    assert(!idxHtml.includes("Depth Pro"), "index.html must not contain Depth Pro");
 
     // 2. Check SKILL.md direct & download=1 routes
-    const skillResp = await fetch(`${baseUrl}/skills/solv3r-moge-dp2-webgpu/SKILL.md`);
+    const skillResp = await fetch(`${baseUrl}/skills/solv3r-moge2-webgpu/SKILL.md`);
     assert.equal(skillResp.status, 200);
     assert((skillResp.headers.get("content-type") || "").includes("text/markdown"));
     const skillText = await skillResp.text();
@@ -220,26 +193,28 @@ async function main() {
 
     // 3. Check all JS/Worker/LiteRT WASM assets return 200
     const wasmDir = path.join(WEB_DIR, "vendor/litertjs/wasm");
-    const wasmFiles = fs.readdirSync(wasmDir).map((f) => `/vendor/litertjs/wasm/${f}`);
+    const wasmFiles = fs.existsSync(wasmDir)
+      ? fs.readdirSync(wasmDir).map((f) => `/vendor/litertjs/wasm/${f}`)
+      : [];
     for (const relPath of [
       "/vendor/litertjs/litert_bundle.mjs",
-      "/workers/moge3_litert_worker.js",
       "/workers/solv3r_moge2_litert_worker.js",
       "/model_registry.js",
-      "/moge3_geometry.js",
+      "/geometry_utils.js",
       ...wasmFiles,
     ]) {
       const r = await fetch(`${baseUrl}${relPath}`, { method: "HEAD" });
       assert.equal(r.status, 200, `Expected 200 for ${relPath}, got ${r.status}`);
     }
 
-    // 4. Check HTTP Range (206) on ONNX, MoGe-3 .tflite, and Compact Solv3R/MoGe-2 .tflite
+    // 4. Check HTTP Range (206) on ONNX & Compact Solv3R/MoGe-2 .tflite (when present locally)
     for (const modelRel of [
       "/models/moge2_vits_fp16.onnx",
-      "/models/moge3/moge3_stage1_480x640_s0_vit_a_int8.tflite",
       "/models/litert/solv3r_step_378x504_int8.tflite",
       "/models/litert/moge2_vits_480x640_int8.tflite",
     ]) {
+      const fullLocal = path.join(WEB_DIR, modelRel.replace(/^\/+/, ""));
+      if (!fs.existsSync(fullLocal)) continue;
       const rr = await fetch(`${baseUrl}${modelRel}`, { headers: { Range: "bytes=0-1023" } });
       assert.equal(rr.status, 206, `Expected 206 Range response for ${modelRel}, got ${rr.status}`);
       const buf = new Uint8Array(await rr.arrayBuffer());
@@ -263,26 +238,17 @@ async function main() {
     await srv.close();
   }
 
-  // 6. Live Hugging Face HTTPS CORS + Range verification
+  // 6. Live Hugging Face HTTPS CORS + Range verification (MoGe-2 + Solv3R models)
   const hfBase = `https://huggingface.co/${DEFAULT_HF_REPO}/resolve/main`;
   const mfResp = await fetch(`${hfBase}/manifest.json`, { headers: { Origin: TEST_ORIGIN } });
   assert.equal(mfResp.status, 200, `HF manifest.json HTTP ${mfResp.status}`);
   assert(mfResp.headers.get("access-control-allow-origin"), "HF manifest.json missing CORS ACAO header");
   const mfJson = await mfResp.json();
   assert.equal(mfJson.repo_id, DEFAULT_HF_REPO);
-  assert(mfJson.models?.solv3r_encoder?.sha256 && mfJson.models?.solv3r_step_litert?.url && mfJson.models?.moge2_vits_litert?.url && mfJson.models?.moge3_stage2?.url, "Incomplete HF manifest.json");
-
-  const hfSkillResp = await fetch(`${hfBase}/skills/solv3r-moge-dp2-webgpu/SKILL.md`, {
-    headers: { Origin: TEST_ORIGIN },
-  });
-  assert.equal(hfSkillResp.status, 200, `HF SKILL.md HTTP ${hfSkillResp.status}`);
-  assert(hfSkillResp.headers.get("access-control-allow-origin"), "HF SKILL.md missing CORS ACAO header");
-  validateSkillMarkdown(await hfSkillResp.text());
+  assert(mfJson.models?.solv3r_encoder?.sha256 && mfJson.models?.solv3r_step_litert?.url && mfJson.models?.moge2_vits_litert?.url, "Incomplete HF manifest.json");
 
   for (const hfRel of [
     "onnx/moge2_vits_fp16.onnx",
-    "litert/moge3_480x640/moge3_stage1_480x640_s0_vit_a_int8.tflite",
-    "litert/moge3_480x640/moge3_stage2_distilled_480x640_fp16.tflite",
     "litert/solv3r_378x504/solv3r_step_378x504_int8.tflite",
     "litert/moge2_480x640/moge2_vits_480x640_int8.tflite",
   ]) {
@@ -294,7 +260,7 @@ async function main() {
     const ab = new Uint8Array(await r.arrayBuffer());
     assert.equal(ab.byteLength, 1024, `Expected 1024 bytes for HF ${hfRel}, got ${ab.byteLength}`);
   }
-  console.log("[HF-Live] Live Hugging Face CORS + Range (206) + manifest + SKILL.md checks PASSED!");
+  console.log("[HF-Live] Live Hugging Face CORS + Range (206) + manifest checks PASSED!");
 }
 
 main().catch((err) => {

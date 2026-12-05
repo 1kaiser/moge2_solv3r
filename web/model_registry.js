@@ -38,48 +38,6 @@ export const MODEL_FILES = {
     approxMb: 72.04,
     runtime: "ort-webgpu",
   },
-  depthpro2s_fov: {
-    localPath: "models/depthpro2s_fov_fp16.onnx",
-    hfPath: "onnx/depthpro2s_fov_fp16.onnx",
-    approxMb: 47.31,
-    runtime: "ort-webgpu",
-  },
-  depthpro2s_depth: {
-    localPath: "models/depthpro2s_depth_fp16.onnx",
-    hfPath: "onnx/depthpro2s_depth_fp16.onnx",
-    approxMb: 49.41,
-    runtime: "ort-webgpu",
-  },
-  moge3_s0: {
-    localPath: "models/moge3/moge3_stage1_480x640_s0_vit_a_int8.tflite",
-    hfPath: "litert/moge3_480x640/moge3_stage1_480x640_s0_vit_a_int8.tflite",
-    approxMb: 108.51,
-    runtime: "litert-webgpu",
-  },
-  moge3_s1: {
-    localPath: "models/moge3/moge3_stage1_480x640_s1_vit_b_int8.tflite",
-    hfPath: "litert/moge3_480x640/moge3_stage1_480x640_s1_vit_b_int8.tflite",
-    approxMb: 102.96,
-    runtime: "litert-webgpu",
-  },
-  moge3_s2: {
-    localPath: "models/moge3/moge3_stage1_480x640_s2_vit_c_int8.tflite",
-    hfPath: "litert/moge3_480x640/moge3_stage1_480x640_s2_vit_c_int8.tflite",
-    approxMb: 106.17,
-    runtime: "litert-webgpu",
-  },
-  moge3_s3: {
-    localPath: "models/moge3/moge3_stage1_480x640_s3_heads_int8.tflite",
-    hfPath: "litert/moge3_480x640/moge3_stage1_480x640_s3_heads_int8.tflite",
-    approxMb: 94.32,
-    runtime: "litert-webgpu",
-  },
-  moge3_stage2: {
-    localPath: "models/moge3/moge3_stage2_distilled_480x640_fp16.tflite",
-    hfPath: "litert/moge3_480x640/moge3_stage2_distilled_480x640_fp16.tflite",
-    approxMb: 20.22,
-    runtime: "litert-webgpu",
-  },
   solv3r_encoder_litert: {
     localPath: "models/litert/solv3r_encoder_378x504_int8.tflite",
     hfPath: "litert/solv3r_378x504/solv3r_encoder_378x504_int8.tflite",

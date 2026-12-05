@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Headless Chrome WebGPU Verification Script for Solv3R (Fixed Decoder) + MoGe-2 + Depth Pro 2 S vs COLMAP GT.
+ * Headless Chrome WebGPU Verification Script for Solv3R + MoGe-2 ViT-S vs COLMAP GT.
  * Works on Linux workstations (L1/C1/E3) and Google Colab GPU VMs with real Vulkan ICD.
  */
 
@@ -101,7 +101,7 @@ function parseCliArg(prefix, fallback = null) {
   return hit ? hit.slice(prefix.length) : fallback;
 }
 
-async function runOneVerifyPass({ browser, chromeBin, serverUrl, backendArg, modeArg, sourceArg, hfRepoArg, multiBackend }) {
+async function runOneVerifyPass({ browser, chromeBin, serverUrl, backendArg, sourceArg, hfRepoArg, multiBackend }) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 860 } });
   const pageErrors = [];
   page.on("console", (msg) => console.log(`[browser:${backendArg}:${msg.type()}] ${msg.text()}`));
@@ -111,7 +111,7 @@ async function runOneVerifyPass({ browser, chromeBin, serverUrl, backendArg, mod
   });
 
   try {
-    const qp = new URLSearchParams({ autorun: "1", backend: backendArg, mode: modeArg, modelSource: sourceArg });
+    const qp = new URLSearchParams({ autorun: "1", backend: backendArg, modelSource: sourceArg });
     if (hfRepoArg) qp.set("hfRepo", hfRepoArg);
     await page.goto(`${serverUrl}/index.html?${qp.toString()}`, {
       waitUntil: "load",
@@ -144,37 +144,17 @@ async function runOneVerifyPass({ browser, chromeBin, serverUrl, backendArg, mod
     await page.screenshot({ path: fullUiPath });
     fs.writeFileSync(mogeCanvasPath, Buffer.from(canvasDataUrlMoge.replace(/^data:image\/png;base64,/, ""), "base64"));
 
-    const isMoge3Only = modeArg === "moge3";
     const statsMoge = await measureCanvasDataUrl(page, canvasDataUrlMoge);
-    const statsColmap = await captureModeCanvas(
-      page,
-      isMoge3Only ? "#modeColmapMoge3Btn" : "#modeColmapMogeBtn",
-      colmapCanvasPath
-    );
-    const statsNorm = await captureModeCanvas(
-      page,
-      isMoge3Only ? "#modeMoge3NormalsBtn" : "#modeMogeNormalsBtn",
-      normCanvasPath
-    );
-    let statsMoge3 = null;
-    if (modeArg === "all" && report.moge3) {
-      statsMoge3 = await captureModeCanvas(
-        page,
-        "#modeMoge3Btn",
-        path.join(OUTPUT_DIR, `webgpu_moge3_solv3r${suffix}_3d_canvas.png`)
-      );
-    }
-    await page.click(isMoge3Only ? "#modeMoge3Btn" : "#modeMogeBtn");
+    const statsColmap = await captureModeCanvas(page, "#modeColmapMogeBtn", colmapCanvasPath);
+    const statsNorm = await captureModeCanvas(page, "#modeMogeNormalsBtn", normCanvasPath);
+    await page.click("#modeMogeBtn");
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
-    report.canvas_audit = isMoge3Only
-      ? { moge3_solv3r: statsMoge, moge3_colmap_gt: statsColmap, moge3_normals: statsNorm }
-      : {
-          moge2_solv3r: statsMoge,
-          moge2_colmap_gt: statsColmap,
-          moge2_normals: statsNorm,
-          ...(statsMoge3 ? { moge3_solv3r: statsMoge3 } : {}),
-        };
+    report.canvas_audit = {
+      moge2_solv3r: statsMoge,
+      moge2_colmap_gt: statsColmap,
+      moge2_normals: statsNorm,
+    };
     report.page_errors = pageErrors;
     fs.writeFileSync(mogeReportPath, JSON.stringify(report, null, 2));
     fs.writeFileSync(compatReportPath, JSON.stringify(report, null, 2));
@@ -204,42 +184,25 @@ async function runOneVerifyPass({ browser, chromeBin, serverUrl, backendArg, mod
     if (!report.solv3r_vs_colmap || report.solv3r_vs_colmap.ate_pct_span >= 3.5) {
       throw new Error(`[${backendArg}] Solv3R vs COLMAP ATE % too high: ${report.solv3r_vs_colmap?.ate_pct_span}`);
     }
-    if (report.moge2) {
-      if (report.solv3r_vs_colmap.moge2_solv3r_vs_sfm_med_cm >= 35.0) {
-        throw new Error(`[${backendArg}] MoGe-2 + Solv3R vs COLMAP SfM median error too high: ${report.solv3r_vs_colmap.moge2_solv3r_vs_sfm_med_cm} cm`);
-      }
-      const scales = report.moge2.init_sim3_scales;
-      const scaleRatio = Math.max(...scales) / Math.max(Math.min(...scales), 1e-6);
-      if (scaleRatio >= 1.5) {
-        throw new Error(`[${backendArg}] Inconsistent init_sim3_scales (${scales}): ratio=${scaleRatio.toFixed(2)}`);
-      }
-      if (!(report.moge2.stageC_median_cm < report.moge2.stageA_median_cm && report.moge2.stageC_median_cm < 12.0)) {
-        throw new Error(
-          `[${backendArg}] Stage-C alignment did not converge cleanly: A=${report.moge2.stageA_median_cm}cm -> C=${report.moge2.stageC_median_cm}cm`
-        );
-      }
+    if (report.solv3r_vs_colmap.moge2_solv3r_vs_sfm_med_cm >= 35.0) {
+      throw new Error(`[${backendArg}] MoGe-2 + Solv3R vs COLMAP SfM median error too high: ${report.solv3r_vs_colmap.moge2_solv3r_vs_sfm_med_cm} cm`);
     }
-    if (report.moge3) {
-      const m3Scales = report.moge3.init_sim3_scales;
-      const m3Ratio = Math.max(...m3Scales) / Math.max(Math.min(...m3Scales), 1e-6);
-      if (m3Ratio >= 1.5) {
-        throw new Error(`[${backendArg}] Inconsistent MoGe-3 init_sim3_scales (${m3Scales}): ratio=${m3Ratio.toFixed(2)}`);
-      }
-      if (!(report.moge3.stageC_median_cm < report.moge3.stageA_median_cm && report.moge3.stageC_median_cm < 12.0)) {
-        throw new Error(
-          `[${backendArg}] MoGe-3 Stage-C alignment did not converge cleanly: A=${report.moge3.stageA_median_cm}cm -> C=${report.moge3.stageC_median_cm}cm`
-        );
-      }
+    const scales = report.moge2.init_sim3_scales;
+    const scaleRatio = Math.max(...scales) / Math.max(Math.min(...scales), 1e-6);
+    if (scaleRatio >= 1.5) {
+      throw new Error(`[${backendArg}] Inconsistent init_sim3_scales (${scales}): ratio=${scaleRatio.toFixed(2)}`);
+    }
+    if (!(report.moge2.stageC_median_cm < report.moge2.stageA_median_cm && report.moge2.stageC_median_cm < 12.0)) {
+      throw new Error(
+        `[${backendArg}] Stage-C alignment did not converge cleanly: A=${report.moge2.stageA_median_cm}cm -> C=${report.moge2.stageC_median_cm}cm`
+      );
     }
     if (pageErrors.length > 0) {
       throw new Error(`[${backendArg}] Uncaught browser page errors: ${pageErrors.join(" | ")}`);
     }
-    const primaryRes = report.moge2 || report.moge3;
-    const scales = primaryRes.init_sim3_scales;
-    const scaleRatio = Math.max(...scales) / Math.max(Math.min(...scales), 1e-6);
     console.log(
       `[Verify-WebGPU:${backendArg}] ALL FIXED CHECKS PASSED | ATE=${report.solv3r_vs_colmap.ate_pct_span}% | ` +
-      `Stage A->C=${primaryRes.stageA_median_cm}->${primaryRes.stageC_median_cm}cm | scaleRatio=${scaleRatio.toFixed(2)}x`
+      `Stage A->C=${report.moge2.stageA_median_cm}->${report.moge2.stageC_median_cm}cm | scaleRatio=${scaleRatio.toFixed(2)}x`
     );
   } finally {
     try { await page.close(); } catch (_) {}
@@ -249,12 +212,11 @@ async function runOneVerifyPass({ browser, chromeBin, serverUrl, backendArg, mod
 async function main() {
   const { chromium } = loadPlaywright();
   const chromeBin = findChromeBinary();
-  const backendArg = parseCliArg("--backend=", "onnx");
-  const modeArg = parseCliArg("--mode=", "both");
+  const backendArg = parseCliArg("--backend=", "litert");
   const sourceArg = parseCliArg("--source=", "local");
   const hfRepoArg = parseCliArg("--hf-repo=", null);
-  const backends = backendArg === "both" ? ["onnx", "litert"] : [backendArg];
-  console.log(`[Verify-WebGPU] Using Chrome binary: ${chromeBin} | backends=${backends.join(",")} | mode=${modeArg} | source=${sourceArg}`);
+  const backends = backendArg === "both" ? ["litert", "onnx"] : [backendArg];
+  console.log(`[Verify-WebGPU] Using Chrome binary: ${chromeBin} | backends=${backends.join(",")} | mode=moge2 | source=${sourceArg}`);
 
   let serverHandle = null;
   let browser = null;
@@ -293,7 +255,6 @@ async function main() {
         chromeBin,
         serverUrl: serverHandle.url,
         backendArg: b,
-        modeArg,
         sourceArg,
         hfRepoArg,
         multiBackend: backends.length > 1,

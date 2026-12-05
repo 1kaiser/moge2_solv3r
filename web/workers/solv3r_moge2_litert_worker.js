@@ -1,6 +1,6 @@
 import * as litert from "../vendor/litertjs/litert_bundle.mjs";
 import { MODEL_CACHE_NAME, fetchCachedModelBytes } from "../model_registry.js";
-import { disambiguateMoGe2Outputs, splitSolv3rDepthAndConf } from "../moge3_geometry.js";
+import { disambiguateMoGe2Outputs, splitSolv3rDepthAndConf } from "../geometry_utils.js";
 
 const { loadLiteRt, loadAndCompile, Tensor } = litert;
 const CDN_LITERT_WASM_DIR = "https://cdn.jsdelivr.net/npm/@litertjs/core@2.6.0/wasm/";

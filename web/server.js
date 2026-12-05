@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * 100% Pure Node.js HTTP Range (206) Server for Solv3R + Apple Depth Pro 2 S WebGPU App.
- * Serves offline vendor bundles, sample keyframes, and FP16 ONNX models with COOP/COEP headers.
+ * 100% Pure Node.js HTTP Range (206) Server for Solv3R + MoGe-2 WebGPU App.
+ * Serves offline vendor bundles, sample keyframes, and FP16/INT8 models with COOP/COEP headers.
  */
 
 import http from "node:http";
@@ -63,7 +63,7 @@ export async function startWebGpuServer(options = {}) {
 
     let rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     if (rel === "SKILL.md") {
-      rel = "skills/solv3r-moge-dp2-webgpu/SKILL.md";
+      rel = "skills/solv3r-moge2-webgpu/SKILL.md";
     }
     const target = path.resolve(webDir, rel);
     if (!target.startsWith(webDir + path.sep) && target !== webDir) {

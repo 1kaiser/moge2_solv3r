@@ -8,10 +8,7 @@ import {
   normalizeHfRepo,
   resolveModelUrl,
 } from "./model_registry.js";
-import {
-  buildPointCloudPlyBinary,
-  rawCoordAndDeltaToAffinePoints,
-} from "./moge3_geometry.js";
+import { buildPointCloudPlyBinary } from "./geometry_utils.js";
 
 let SOLV_H = 378;
 let SOLV_W = 504;
@@ -19,11 +16,8 @@ const MOGE_IN_H = 420;
 const MOGE_IN_W = 560;
 const MOGE_OUT_H = 480;
 const MOGE_OUT_W = 640;
-const DP2_H = 288;
-const DP2_W = 384;
 const SOLV_CALLS = 16;
-const IMAGENET_MEAN = [0.485, 0.456, 0.406];
-const IMAGENET_STD = [0.229, 0.224, 0.225];
+const MIN_DEPTH_M = 0.03;
 
 const logBox = document.getElementById("logBox");
 const adapterBadge = document.getElementById("adapterBadge");
@@ -33,17 +27,12 @@ const framesGrid = document.getElementById("framesGrid");
 const downloadProgressEl = document.getElementById("downloadProgress");
 const modelSourceSelect = document.getElementById("modelSourceSelect");
 const backendSelect = document.getElementById("backendSelect");
-const pipelineModeSelect = document.getElementById("pipelineModeSelect");
 const hfRepoInput = document.getElementById("hfRepoInput");
 const clearCacheBtn = document.getElementById("clearCacheBtn");
 const runBtn = document.getElementById("runBtn");
 const modeMogeBtn = document.getElementById("modeMogeBtn");
 const modeColmapMogeBtn = document.getElementById("modeColmapMogeBtn");
 const modeMogeNormalsBtn = document.getElementById("modeMogeNormalsBtn");
-const modeMoge3Btn = document.getElementById("modeMoge3Btn");
-const modeColmapMoge3Btn = document.getElementById("modeColmapMoge3Btn");
-const modeMoge3NormalsBtn = document.getElementById("modeMoge3NormalsBtn");
-const modeDp2Btn = document.getElementById("modeDp2Btn");
 const modeSolvBtn = document.getElementById("modeSolvBtn");
 const toggleColmapOverlayBtn = document.getElementById("toggleColmapOverlayBtn");
 const exportPlyBtn = document.getElementById("exportPlyBtn");
@@ -56,7 +45,8 @@ const IS_LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(window.location.
 if (!IS_LOCAL_HOST) {
   if (modelSourceSelect) modelSourceSelect.value = "hf";
   if (backendSelect) backendSelect.value = "litert";
-  if (pipelineModeSelect) pipelineModeSelect.value = "moge2";
+} else {
+  if (backendSelect) backendSelect.value = "onnx";
 }
 
 const initParams = new URLSearchParams(window.location.search);
@@ -68,11 +58,6 @@ if (initParams.get("hfRepo")) {
 }
 if (initParams.get("backend") === "litert" || initParams.get("backend") === "onnx") {
   if (backendSelect) backendSelect.value = initParams.get("backend");
-}
-if (["all", "both", "moge2", "moge3"].includes(initParams.get("mode") || "")) {
-  pipelineModeSelect.value = initParams.get("mode");
-} else if (initParams.get("autorun") === "1") {
-  pipelineModeSelect.value = "both";
 }
 
 function log(msg) {
@@ -111,30 +96,18 @@ scene.add(gridHelper);
 const cloudGroupMoge = new THREE.Group();
 const cloudGroupColmapMoge = new THREE.Group();
 const cloudGroupMogeNormals = new THREE.Group();
-const cloudGroupMoge3 = new THREE.Group();
-const cloudGroupColmapMoge3 = new THREE.Group();
-const cloudGroupMoge3Normals = new THREE.Group();
-const cloudGroupDp2 = new THREE.Group();
 const cloudGroupSolv = new THREE.Group();
 const solvFrustumGroup = new THREE.Group();
 const colmapOverlayGroup = new THREE.Group();
 
 cloudGroupColmapMoge.visible = false;
 cloudGroupMogeNormals.visible = false;
-cloudGroupMoge3.visible = false;
-cloudGroupColmapMoge3.visible = false;
-cloudGroupMoge3Normals.visible = false;
-cloudGroupDp2.visible = false;
 cloudGroupSolv.visible = false;
 colmapOverlayGroup.visible = true;
 
 scene.add(cloudGroupMoge);
 scene.add(cloudGroupColmapMoge);
 scene.add(cloudGroupMogeNormals);
-scene.add(cloudGroupMoge3);
-scene.add(cloudGroupColmapMoge3);
-scene.add(cloudGroupMoge3Normals);
-scene.add(cloudGroupDp2);
 scene.add(cloudGroupSolv);
 scene.add(solvFrustumGroup);
 scene.add(colmapOverlayGroup);
@@ -143,10 +116,6 @@ const viewHudLabels = {
   moge: "",
   colmapMoge: "",
   mogeNormals: "",
-  moge3: "",
-  colmapMoge3: "",
-  moge3Normals: "",
-  dp2: "",
   solv: "",
 };
 
@@ -289,7 +258,21 @@ function drawResizedPixels(img, w, h) {
   const ctx = c.getContext("2d");
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(img, 0, 0, w, h);
+  const iw = img.naturalWidth || img.width || w;
+  const ih = img.naturalHeight || img.height || h;
+  const targetAr = w / h;
+  const srcAr = iw / Math.max(ih, 1);
+  let sx = 0, sy = 0, sw = iw, sh = ih;
+  if (Math.abs(srcAr - targetAr) > 1e-3) {
+    if (srcAr > targetAr) {
+      sw = Math.round(ih * targetAr);
+      sx = Math.floor((iw - sw) * 0.5);
+    } else {
+      sh = Math.round(iw / targetAr);
+      sy = Math.floor((ih - sh) * 0.5);
+    }
+  }
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, w, h);
   return ctx.getImageData(0, 0, w, h).data;
 }
 
@@ -331,33 +314,13 @@ function imageToTensors(img) {
   const dMOut = drawResizedPixels(img, MOGE_OUT_W, MOGE_OUT_H);
   const nMOut = MOGE_OUT_W * MOGE_OUT_H;
   const mogeRgbU8 = new Uint8Array(3 * nMOut);
-  const mogeRgb480Nhwc = new Float32Array(3 * nMOut);
   for (let i = 0; i < nMOut; i++) {
-    const r = dMOut[4 * i];
-    const g = dMOut[4 * i + 1];
-    const b = dMOut[4 * i + 2];
-    mogeRgbU8[3 * i] = r;
-    mogeRgbU8[3 * i + 1] = g;
-    mogeRgbU8[3 * i + 2] = b;
-    mogeRgb480Nhwc[3 * i] = r / 255.0;
-    mogeRgb480Nhwc[3 * i + 1] = g / 255.0;
-    mogeRgb480Nhwc[3 * i + 2] = b / 255.0;
+    mogeRgbU8[3 * i] = dMOut[4 * i];
+    mogeRgbU8[3 * i + 1] = dMOut[4 * i + 1];
+    mogeRgbU8[3 * i + 2] = dMOut[4 * i + 2];
   }
 
-  const dD = drawResizedPixels(img, DP2_W, DP2_H);
-  const nD = DP2_W * DP2_H;
-  const dpChw = new Float32Array(3 * nD);
-  const dpRgbU8 = new Uint8Array(3 * nD);
-  for (let i = 0; i < nD; i++) {
-    const r = dD[4 * i], g = dD[4 * i + 1], b = dD[4 * i + 2];
-    dpRgbU8[3 * i] = r;
-    dpRgbU8[3 * i + 1] = g;
-    dpRgbU8[3 * i + 2] = b;
-    dpChw[i] = (r / 255.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
-    dpChw[nD + i] = (g / 255.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
-    dpChw[2 * nD + i] = (b / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
-  }
-  return { solvChw, solvNhwc, solvRgbU8, mogeInChw, mogeRgbU8, mogeInNhwc, mogeRgb480Nhwc, dpChw, dpRgbU8 };
+  return { solvChw, solvNhwc, solvRgbU8, mogeInChw, mogeRgbU8, mogeInNhwc };
 }
 
 function turboColor(t) {
@@ -396,7 +359,7 @@ function renderMetricDepthTile(canvas, depth, validMask, H, W) {
   const N = H * W;
   const invPos = [];
   for (let i = 0; i < N; i += 4) {
-    if (validMask[i] && Number.isFinite(depth[i]) && depth[i] > 0.05) {
+    if (validMask[i] && Number.isFinite(depth[i]) && depth[i] > MIN_DEPTH_M) {
       invPos.push(1.0 / depth[i]);
     }
   }
@@ -405,7 +368,7 @@ function renderMetricDepthTile(canvas, depth, validMask, H, W) {
   const hi = invPos.length ? invPos[Math.floor(invPos.length * 0.98)] : 1.0;
   const span = Math.max(hi - lo, 1e-6);
   for (let i = 0; i < N; i++) {
-    if (validMask[i] && Number.isFinite(depth[i]) && depth[i] > 0.05) {
+    if (validMask[i] && Number.isFinite(depth[i]) && depth[i] > MIN_DEPTH_M) {
       const [r, g, b] = turboColor((1.0 / depth[i] - lo) / span);
       img.data[4 * i] = r; img.data[4 * i + 1] = g; img.data[4 * i + 2] = b;
     } else {
@@ -820,7 +783,7 @@ function safeUnprojectMoGe2Gltf(points, normal, mask, metricScale, rgbU8, H, W) 
     const px = points[3 * i], py = points[3 * i + 1], pz = points[3 * i + 2];
     if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) continue;
     const Zc = (pz + shift) * metricScale;
-    if (Number.isFinite(Zc) && Zc > 0.05) {
+    if (Number.isFinite(Zc) && Zc > MIN_DEPTH_M) {
       depthSafe[i] = Zc;
       validCandidates[i] = 1;
       finiteDepths.push(Zc);
@@ -838,7 +801,7 @@ function safeUnprojectMoGe2Gltf(points, normal, mask, metricScale, rgbU8, H, W) 
       const idx = y * W + x;
       if (!validCandidates[idx]) continue;
       const d = depthSafe[idx];
-      if (d <= 0.05 || d > farCap) continue;
+      if (d <= MIN_DEPTH_M || d > farCap) continue;
 
       let dMin = d, dMax = d;
       for (let dy = -1; dy <= 1; dy++) {
@@ -867,63 +830,6 @@ function safeUnprojectMoGe2Gltf(points, normal, mask, metricScale, rgbU8, H, W) 
     H, W, depthSafe, validMask, farCap, focal, shift, fovXDeg, fovYDeg, metricScale,
     ptsCamGltf: new Float32Array(ptsOut),
     normalsCamGltf: new Float32Array(normalsOut),
-    cols: new Float32Array(colsOut),
-    uvs: new Float32Array(uvsOut),
-  };
-}
-
-function safeUnprojectDP2Gltf(invD, fPx, rgbU8) {
-  const H = DP2_H, W = DP2_W, N = H * W;
-  const depthRaw = new Float32Array(N);
-  const finiteDepths = [];
-  for (let i = 0; i < N; i++) {
-    const iv = invD[i];
-    if (Number.isFinite(iv) && iv > 1e-6) {
-      const d = fPx / (W * iv);
-      if (Number.isFinite(d) && d > 0.05) {
-        depthRaw[i] = d;
-        finiteDepths.push(d);
-      }
-    }
-  }
-  finiteDepths.sort((a, b) => a - b);
-  const farCap = finiteDepths.length ? finiteDepths[Math.floor(finiteDepths.length * 0.985)] : 50.0;
-
-  const cx = (W - 1) * 0.5, cy = (H - 1) * 0.5;
-  const ptsOut = [], colsOut = [], uvsOut = [];
-  const validMask = new Uint8Array(N);
-
-  for (let y = 0; y < H; y++) {
-    const vNorm = H > 1 ? y / (H - 1) : 0.0;
-    for (let x = 0; x < W; x++) {
-      const idx = y * W + x;
-      const d = depthRaw[idx];
-      if (d <= 0.05 || d > farCap) continue;
-      let dMin = d, dMax = d;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const yy = Math.max(0, Math.min(H - 1, y + dy));
-          const xx = Math.max(0, Math.min(W - 1, x + dx));
-          const dn = depthRaw[yy * W + xx] || farCap;
-          if (dn < dMin) dMin = dn;
-          if (dn > dMax) dMax = dn;
-        }
-      }
-      const relRange = (dMax - dMin) / Math.max(dMax, 1e-5);
-      const span = dMax - dMin;
-      const normDist = span > 1e-6 ? Math.abs(d - 0.5 * (dMax + dMin)) / (0.5 * span) : 1.0;
-      if (relRange > 0.045 && normDist < 0.5) continue;
-
-      validMask[idx] = 1;
-      ptsOut.push(((x - cx) / fPx) * d, -(((y - cy) / fPx) * d), -d);
-      colsOut.push(rgbU8[3 * idx] / 255, rgbU8[3 * idx + 1] / 255, rgbU8[3 * idx + 2] / 255);
-      uvsOut.push(W > 1 ? x / (W - 1) : 0.0, vNorm);
-    }
-  }
-  return {
-    H, W, depthSafe: depthRaw, validMask, farCap,
-    ptsCamGltf: new Float32Array(ptsOut),
-    normalsCamGltf: null,
     cols: new Float32Array(colsOut),
     uvs: new Float32Array(uvsOut),
   };
@@ -1054,8 +960,8 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
   // Stage B -> C cross-view anchor alignment in unified metric space
   let anchorPts = [];
   let hash = null;
-  let sceneSpan = 4.0;
-  let ovRad = 0.6;
+  let sceneSpan = 0.5;
+  let ovRad = 0.07;
   const GH = 18, GW = 24;
 
   const allPositions = [], allColors = [], allNormalColors = [];
@@ -1110,8 +1016,8 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
       for (let i = 0; i < anchorPts.length / 3; i++) {
         rads.push(Math.hypot(anchorPts[3 * i] - mx, anchorPts[3 * i + 1] - my, anchorPts[3 * i + 2] - mz));
       }
-      sceneSpan = Math.max(1.5, percentileOf(rads, 90));
-      ovRad = Math.max(0.14 * sceneSpan, 0.35);
+      sceneSpan = Math.max(0.15, percentileOf(rads, 90));
+      ovRad = Math.max(0.14 * sceneSpan, 0.035);
       hash = new SpatialHash3D(new Float32Array(anchorPts), ovRad);
     } else {
       const measureErr = (arr, maxR) => {
@@ -1284,19 +1190,11 @@ function setActiveCloudMode(mode) {
   cloudGroupMoge.visible = mode === "moge";
   cloudGroupColmapMoge.visible = mode === "colmapMoge";
   cloudGroupMogeNormals.visible = mode === "mogeNormals";
-  cloudGroupMoge3.visible = mode === "moge3";
-  cloudGroupColmapMoge3.visible = mode === "colmapMoge3";
-  cloudGroupMoge3Normals.visible = mode === "moge3Normals";
-  cloudGroupDp2.visible = mode === "dp2";
   cloudGroupSolv.visible = mode === "solv";
 
   modeMogeBtn.classList.toggle("active", mode === "moge");
   modeColmapMogeBtn.classList.toggle("active", mode === "colmapMoge");
   modeMogeNormalsBtn.classList.toggle("active", mode === "mogeNormals");
-  modeMoge3Btn.classList.toggle("active", mode === "moge3");
-  modeColmapMoge3Btn.classList.toggle("active", mode === "colmapMoge3");
-  modeMoge3NormalsBtn.classList.toggle("active", mode === "moge3Normals");
-  modeDp2Btn.classList.toggle("active", mode === "dp2");
   modeSolvBtn.classList.toggle("active", mode === "solv");
   if (exportPlyBtn) exportPlyBtn.disabled = !cloudDataByMode[mode];
 
@@ -1580,83 +1478,20 @@ async function runMoGe2InLiteRtWorker(frameInputs, modelOpts) {
   }
 }
 
-async function runMoGe3InWorker(frameInputs, modelOpts) {
-  const modelUrls = {
-    s0: resolveModelUrl("moge3_s0", modelOpts),
-    s1: resolveModelUrl("moge3_s1", modelOpts),
-    s2: resolveModelUrl("moge3_s2", modelOpts),
-    s3: resolveModelUrl("moge3_s3", modelOpts),
-    stage2: resolveModelUrl("moge3_stage2", modelOpts),
-  };
-
-  async function executeWithMode(executionMode) {
-    const rpc = createWorkerClient("./workers/moge3_litert_worker.js", "Running MoGe-3 Worker...");
-    try {
-      setStatus(`Initializing MoGe-3 Worker (${executionMode})...`, "");
-      await rpc.call("init", { executionMode, modelUrls });
-      const outputs = [];
-      const perViewMs = [];
-      const t0 = performance.now();
-      for (let s = 0; s < frameInputs.length; s++) {
-        setStatus(`Running MoGe-3 Hybrid View ${s + 1}/${frameInputs.length} (${executionMode})...`, "");
-        const xNhwc = new Float32Array(frameInputs[s].mogeInNhwc);
-        const rgb480Nhwc = new Float32Array(frameInputs[s].mogeRgb480Nhwc);
-        const res = await rpc.call(
-          "infer_frame",
-          { xNhwc, rgb480Nhwc },
-          [xNhwc.buffer, rgb480Nhwc.buffer]
-        );
-        perViewMs.push(res.inferMs);
-        const affinePts = rawCoordAndDeltaToAffinePoints(res.rawCoord, res.deltaLogz, MOGE_OUT_H, MOGE_OUT_W);
-        outputs.push({
-          points: affinePts,
-          normal: res.normal,
-          mask: res.mask,
-          metricScale: res.metricScale,
-          inferMs: res.inferMs,
-        });
-      }
-      const totalMs = Number((performance.now() - t0).toFixed(1));
-      try {
-        await rpc.call("dispose", {});
-      } catch (_) {}
-      return { outputs, totalMs, perViewMs, executionMode };
-    } finally {
-      rpc.terminate();
-    }
-  }
-
-  try {
-    return await executeWithMode("coresident");
-  } catch (err) {
-    const msg = err ? (err.message || String(err)) : "coresident_failed";
-    log(`[WARN] MoGe-3 coresident worker aborted (${msg}); respawning fresh worker in streaming mode...`);
-    return await executeWithMode("streaming");
-  }
-}
-
 async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {}) {
   runBtn.disabled = true;
   window.__prototypeDone = false;
   window.__prototypeError = null;
   const tStart = performance.now();
   const urlParams = new URLSearchParams(window.location.search);
-  const urlMode =
-    overrideOpts.mode ||
-    urlParams.get("mode") ||
-    pipelineModeSelect?.value ||
-    "both";
   const activeBackendRaw =
     overrideOpts.backend ||
     urlParams.get("backend") ||
     backendSelect?.value ||
-    "onnx";
+    "litert";
   const activeBackend = activeBackendRaw === "litert" ? "litert" : "onnx";
   if (backendSelect) {
     backendSelect.value = activeBackend;
-  }
-  if (pipelineModeSelect && ["all", "both", "moge2", "moge3"].includes(urlMode)) {
-    pipelineModeSelect.value = urlMode;
   }
   if (overrideOpts.modelSource && modelSourceSelect) {
     modelSourceSelect.value = overrideOpts.modelSource;
@@ -1666,9 +1501,6 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
   }
 
   const modelOpts = currentModelOptions();
-  const runMoge2 = urlMode !== "moge3";
-  const runMoge3 = urlMode === "moge3" || urlMode === "all";
-  const runDp2 = urlMode === "both" || urlMode === "all";
 
   try {
     setStatus("Probing WebGPU...", "");
@@ -1688,9 +1520,9 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
     SOLV_W = tokensMeta.W || 504;
 
     framesGrid.innerHTML = "";
-    framesGrid.style.gridTemplateColumns = runMoge2 && runMoge3 ? "repeat(4, 1fr)" : "repeat(3, 1fr)";
+    framesGrid.style.gridTemplateColumns = "repeat(3, 1fr)";
     const frameInputs = [];
-    const mogeNormCanvases = [], mogeDepthCanvases = [], moge3DepthCanvases = [];
+    const mogeNormCanvases = [], mogeDepthCanvases = [];
     for (let k = 0; k < imageUrls.length; k++) {
       const img = await loadImageElement(imageUrls[k]);
       frameInputs.push(imageToTensors(img));
@@ -1710,28 +1542,15 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       framesGrid.appendChild(tileNorm);
       mogeNormCanvases.push(cvN);
 
-      if (runMoge2) {
-        const tileDep = document.createElement("div");
-        tileDep.className = "frame-tile";
-        const cvD = document.createElement("canvas");
-        tileDep.appendChild(cvD);
-        const capD = document.createElement("span");
-        capD.className = "frame-cap"; capD.textContent = `V0${k} MoGe-2`;
-        tileDep.appendChild(capD);
-        framesGrid.appendChild(tileDep);
-        mogeDepthCanvases.push(cvD);
-      }
-      if (runMoge3) {
-        const tileDep3 = document.createElement("div");
-        tileDep3.className = "frame-tile";
-        const cvD3 = document.createElement("canvas");
-        tileDep3.appendChild(cvD3);
-        const capD3 = document.createElement("span");
-        capD3.className = "frame-cap"; capD3.textContent = `V0${k} MoGe-3`;
-        tileDep3.appendChild(capD3);
-        framesGrid.appendChild(tileDep3);
-        moge3DepthCanvases.push(cvD3);
-      }
+      const tileDep = document.createElement("div");
+      tileDep.className = "frame-tile";
+      const cvD = document.createElement("canvas");
+      tileDep.appendChild(cvD);
+      const capD = document.createElement("span");
+      capD.className = "frame-cap"; capD.textContent = `V0${k} MoGe-2`;
+      tileDep.appendChild(capD);
+      framesGrid.appendChild(tileDep);
+      mogeDepthCanvases.push(cvD);
     }
 
     const S = frameInputs.length;
@@ -1739,7 +1558,7 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
     const sessionsSummary = {};
     const sessionErrors = {};
 
-    let sFov = null, sDp2 = null, sMoge = null;
+    let sMoge = null;
     let msSolvEnc = 0, msSolvStep = 0, msSolvDec = 0, msSolvTotal = 0;
     let callDeltas = [];
     let solvViews = [];
@@ -1759,18 +1578,15 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       const sEnc = await createWebGpuSession("solv3r_encoder", resolveModelUrl("solv3r_encoder", modelOpts));
       const sStep = await createWebGpuSession("solv3r_step", resolveModelUrl("solv3r_step", modelOpts));
       const sDec = await createWebGpuSession("solv3r_decoder", resolveModelUrl("solv3r_decoder", modelOpts));
+      sMoge = await createWebGpuSession("moge2_vits", resolveModelUrl("moge2_vits", modelOpts));
       sessionsSummary.solv3r_encoder = sEnc.epUsed;
       sessionsSummary.solv3r_step = sStep.epUsed;
       sessionsSummary.solv3r_decoder = sDec.epUsed;
+      sessionsSummary.moge2_vits = sMoge.epUsed;
       sessionErrors.solv3r_encoder = sEnc.webgpuErr;
       sessionErrors.solv3r_step = sStep.webgpuErr;
       sessionErrors.solv3r_decoder = sDec.webgpuErr;
-
-      if (runMoge2) {
-        sMoge = await createWebGpuSession("moge2_vits", resolveModelUrl("moge2_vits", modelOpts));
-        sessionsSummary.moge2_vits = sMoge.epUsed;
-        sessionErrors.moge2_vits = sMoge.webgpuErr;
-      }
+      sessionErrors.moge2_vits = sMoge.webgpuErr;
 
       // Stage 1A: Solv3R Encode
       setStatus("Running Solv3R Encode...", "");
@@ -1827,15 +1643,6 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       log(`Solv3R ONNX (${SOLV_CALLS} calls): enc=${msSolvEnc.toFixed(0)}ms, loop=${msSolvStep.toFixed(0)}ms, dec=${msSolvDec.toFixed(0)}ms (Δz: ${callDeltas[0]}->${callDeltas[callDeltas.length - 1]})`);
     }
 
-    if (runDp2) {
-      sFov = await createWebGpuSession("depthpro2s_fov", resolveModelUrl("depthpro2s_fov", modelOpts));
-      sDp2 = await createWebGpuSession("depthpro2s_depth", resolveModelUrl("depthpro2s_depth", modelOpts));
-      sessionsSummary.depthpro2s_fov = sFov.epUsed;
-      sessionsSummary.depthpro2s_depth = sDp2.epUsed;
-      sessionErrors.depthpro2s_fov = sFov.webgpuErr;
-      sessionErrors.depthpro2s_depth = sDp2.webgpuErr;
-    }
-
     // Check WebGPU vs CPU ONNX reference checksums!
     let parityReport = null;
     if (isDefaultSample && refChecksums && refChecksums.views && refChecksums.views.length === S) {
@@ -1868,48 +1675,32 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       document.getElementById("mParity").textContent = "Custom Images";
     }
 
-    // Stage 2A: MoGe-2 ViT-S Normal (4x 560x420 -> 640x480)
+    // Stage 2: MoGe-2 ViT-S Normal (4x 560x420 -> 640x480)
     let msMoge = 0;
     const mogeOutputs = [];
-    if (runMoge2) {
-      if (activeBackend === "litert") {
-        const m2Res = await runMoGe2InLiteRtWorker(frameInputs, modelOpts);
-        msMoge = m2Res.totalMs;
-        mogeOutputs.push(...m2Res.outputs);
-        sessionsSummary.moge2_litert = m2Res.executionMode;
-        sessionErrors.moge2_litert = null;
-        log(`MoGe-2 ViT-S LiteRT Worker (4x ${MOGE_IN_W}x${MOGE_IN_H}): ${msMoge.toFixed(1)} ms`);
-      } else {
-        setStatus("Running MoGe-2 ViT-S (4 views)...", "");
-        const tMoge0 = performance.now();
-        for (let s = 0; s < S; s++) {
-          const out = await sMoge.session.run({
-            image: new ort.Tensor("float32", frameInputs[s].mogeInChw, [1, 3, MOGE_IN_H, MOGE_IN_W]),
-          });
-          mogeOutputs.push({
-            points: Float32Array.from(out.points.data),
-            normal: Float32Array.from(out.normal.data),
-            mask: Float32Array.from(out.mask.data),
-            metricScale: Number(out.metric_scale.data[0]),
-          });
-        }
-        msMoge = performance.now() - tMoge0;
-        log(`MoGe-2 ViT-S ONNX (4x ${MOGE_IN_W}x${MOGE_IN_H}): ${msMoge.toFixed(1)} ms`);
+    if (activeBackend === "litert") {
+      const m2Res = await runMoGe2InLiteRtWorker(frameInputs, modelOpts);
+      msMoge = m2Res.totalMs;
+      mogeOutputs.push(...m2Res.outputs);
+      sessionsSummary.moge2_litert = m2Res.executionMode;
+      sessionErrors.moge2_litert = null;
+      log(`MoGe-2 ViT-S LiteRT Worker (4x ${MOGE_IN_W}x${MOGE_IN_H}): ${msMoge.toFixed(1)} ms`);
+    } else {
+      setStatus("Running MoGe-2 ViT-S (4 views)...", "");
+      const tMoge0 = performance.now();
+      for (let s = 0; s < S; s++) {
+        const out = await sMoge.session.run({
+          image: new ort.Tensor("float32", frameInputs[s].mogeInChw, [1, 3, MOGE_IN_H, MOGE_IN_W]),
+        });
+        mogeOutputs.push({
+          points: Float32Array.from(out.points.data),
+          normal: Float32Array.from(out.normal.data),
+          mask: Float32Array.from(out.mask.data),
+          metricScale: Number(out.metric_scale.data[0]),
+        });
       }
-    }
-
-    // Stage 2A-bis: MoGe-3 Hybrid Sharded INT8 + Distilled S2 FP16 in Dedicated Web Worker
-    let msMoge3 = 0;
-    let moge3WorkerMeta = null;
-    const moge3Outputs = [];
-    if (runMoge3) {
-      const m3Res = await runMoGe3InWorker(frameInputs, modelOpts);
-      msMoge3 = m3Res.totalMs;
-      moge3Outputs.push(...m3Res.outputs);
-      moge3WorkerMeta = { executionMode: m3Res.executionMode, perViewMs: m3Res.perViewMs };
-      sessionsSummary.moge3_litert = `webgpu-${m3Res.executionMode}`;
-      sessionErrors.moge3_litert = null;
-      log(`MoGe-3 Worker [${m3Res.executionMode}] (4x ${MOGE_IN_W}x${MOGE_IN_H}): ${msMoge3.toFixed(1)} ms`);
+      msMoge = performance.now() - tMoge0;
+      log(`MoGe-2 ViT-S ONNX (4x ${MOGE_IN_W}x${MOGE_IN_H}): ${msMoge.toFixed(1)} ms`);
     }
 
     const nTotalSess = Object.keys(sessionsSummary).length;
@@ -1920,42 +1711,12 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       ? `${nWebGpuSess}/${nTotalSess} ${backendLabel}`
       : `${nWebGpuSess}/${nTotalSess} Mixed`;
 
-    // Stage 2B: DepthPro2-S FOV (median across all 4 views) + Joint 4-View Depth
-    let msDp2 = 0, vfovDegDp2 = 0, fPxDp2 = 0, invAllDp2 = null;
-    if (runDp2) {
-      setStatus("Running Depth Pro 2 S...", "");
-      const tDp0 = performance.now();
-      const vfovs = [];
-      for (let s = 0; s < S; s++) {
-        const fovOut = await sFov.session.run({
-          image: new ort.Tensor("float32", frameInputs[s].dpChw, [1, 3, DP2_H, DP2_W]),
-        });
-        vfovs.push(Number(fovOut.fov_deg.data[1]));
-      }
-      vfovDegDp2 = medianOf(vfovs);
-      fPxDp2 = (0.5 * DP2_H) / Math.tan((vfovDegDp2 * Math.PI) / 180 / 2.0);
-
-      const nPixD = 3 * DP2_H * DP2_W;
-      const clipData = new Float32Array(S * nPixD);
-      for (let s = 0; s < S; s++) clipData.set(frameInputs[s].dpChw, s * nPixD);
-      const dpOut = await sDp2.session.run({
-        clip: new ort.Tensor("float32", clipData, [S, 3, DP2_H, DP2_W]),
-      });
-      invAllDp2 = Float32Array.from(dpOut.inverse_depth.data);
-      msDp2 = performance.now() - tDp0;
-      log(`DepthPro2-S FOV(med4)=${vfovDegDp2.toFixed(2)}° (f=${fPxDp2.toFixed(1)}px) + Depth: ${msDp2.toFixed(1)} ms`);
-    }
-
     // Stage 3: Unprojection + Cross-View Stage A -> Stage B -> Stage C Alignment
     setStatus("Running Stage A->B->C Cross-View Alignment...", "");
     const tAlign0 = performance.now();
     cloudGroupMoge.clear();
     cloudGroupColmapMoge.clear();
     cloudGroupMogeNormals.clear();
-    cloudGroupMoge3.clear();
-    cloudGroupColmapMoge3.clear();
-    cloudGroupMoge3Normals.clear();
-    cloudGroupDp2.clear();
     cloudGroupSolv.clear();
     solvFrustumGroup.clear();
     colmapOverlayGroup.clear();
@@ -1963,64 +1724,25 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
 
     const mogeUnprojViews = [];
     const mogeFovX = [], mogeFovY = [], mogeShifts = [], mogeMetricScales = [];
-    let mogeFusion = null;
-    if (runMoge2) {
-      for (let s = 0; s < S; s++) {
-        const mo = mogeOutputs[s];
-        renderNormalTile(mogeNormCanvases[s], mo.normal, mo.mask, MOGE_OUT_H, MOGE_OUT_W);
-        const u = safeUnprojectMoGe2Gltf(mo.points, mo.normal, mo.mask, mo.metricScale, frameInputs[s].mogeRgbU8, MOGE_OUT_H, MOGE_OUT_W);
-        renderMetricDepthTile(mogeDepthCanvases[s], u.depthSafe, u.validMask, MOGE_OUT_H, MOGE_OUT_W);
-        mogeUnprojViews.push(u);
-        mogeFovX.push(Number(u.fovXDeg.toFixed(2)));
-        mogeFovY.push(Number(u.fovYDeg.toFixed(2)));
-        mogeShifts.push(Number(u.shift.toFixed(4)));
-        mogeMetricScales.push(Number(mo.metricScale.toFixed(4)));
-      }
-      mogeFusion = runMultiViewFusionJs(mogeUnprojViews, solvViews, { sampleStep: 5, cloudStride: 3 });
-      cloudGroupMoge.add(buildPointCloudObject(mogeFusion.positions, mogeFusion.colors, 0.032));
-      cloudGroupMogeNormals.add(buildPointCloudObject(mogeFusion.positions, mogeFusion.normalColors, 0.032));
-      cloudDataByMode.moge = { positions: mogeFusion.positions, colors: mogeFusion.colors };
-      cloudDataByMode.mogeNormals = { positions: mogeFusion.positions, colors: mogeFusion.normalColors };
+    for (let s = 0; s < S; s++) {
+      const mo = mogeOutputs[s];
+      renderNormalTile(mogeNormCanvases[s], mo.normal, mo.mask, MOGE_OUT_H, MOGE_OUT_W);
+      const u = safeUnprojectMoGe2Gltf(mo.points, mo.normal, mo.mask, mo.metricScale, frameInputs[s].mogeRgbU8, MOGE_OUT_H, MOGE_OUT_W);
+      renderMetricDepthTile(mogeDepthCanvases[s], u.depthSafe, u.validMask, MOGE_OUT_H, MOGE_OUT_W);
+      mogeUnprojViews.push(u);
+      mogeFovX.push(Number(u.fovXDeg.toFixed(2)));
+      mogeFovY.push(Number(u.fovYDeg.toFixed(2)));
+      mogeShifts.push(Number(u.shift.toFixed(4)));
+      mogeMetricScales.push(Number(mo.metricScale.toFixed(4)));
     }
-
-    const moge3UnprojViews = [];
-    const moge3FovX = [], moge3FovY = [], moge3Shifts = [], moge3MetricScales = [];
-    let moge3Fusion = null;
-    if (runMoge3) {
-      for (let s = 0; s < S; s++) {
-        const m3 = moge3Outputs[s];
-        if (!runMoge2) {
-          renderNormalTile(mogeNormCanvases[s], m3.normal, m3.mask, MOGE_OUT_H, MOGE_OUT_W);
-        }
-        const u3 = safeUnprojectMoGe2Gltf(m3.points, m3.normal, m3.mask, m3.metricScale, frameInputs[s].mogeRgbU8, MOGE_OUT_H, MOGE_OUT_W);
-        renderMetricDepthTile(moge3DepthCanvases[s], u3.depthSafe, u3.validMask, MOGE_OUT_H, MOGE_OUT_W);
-        moge3UnprojViews.push(u3);
-        moge3FovX.push(Number(u3.fovXDeg.toFixed(2)));
-        moge3FovY.push(Number(u3.fovYDeg.toFixed(2)));
-        moge3Shifts.push(Number(u3.shift.toFixed(4)));
-        moge3MetricScales.push(Number(m3.metricScale.toFixed(4)));
-      }
-      moge3Fusion = runMultiViewFusionJs(moge3UnprojViews, solvViews, { sampleStep: 5, cloudStride: 3 });
-      cloudGroupMoge3.add(buildPointCloudObject(moge3Fusion.positions, moge3Fusion.colors, 0.032));
-      cloudGroupMoge3Normals.add(buildPointCloudObject(moge3Fusion.positions, moge3Fusion.normalColors, 0.032));
-      cloudDataByMode.moge3 = { positions: moge3Fusion.positions, colors: moge3Fusion.colors };
-      cloudDataByMode.moge3Normals = { positions: moge3Fusion.positions, colors: moge3Fusion.normalColors };
-    }
-
-    let dp2Fusion = null;
-    if (runDp2) {
-      const dp2UnprojViews = [];
-      for (let s = 0; s < S; s++) {
-        const invSlice = invAllDp2.subarray(s * DP2_H * DP2_W, (s + 1) * DP2_H * DP2_W);
-        dp2UnprojViews.push(safeUnprojectDP2Gltf(invSlice, fPxDp2, frameInputs[s].dpRgbU8));
-      }
-      dp2Fusion = runMultiViewFusionJs(dp2UnprojViews, solvViews, { sampleStep: 4, cloudStride: 2 });
-      cloudGroupDp2.add(buildPointCloudObject(dp2Fusion.positions, dp2Fusion.colors, 0.036));
-      cloudDataByMode.dp2 = { positions: dp2Fusion.positions, colors: dp2Fusion.colors };
-    }
+    const mogeFusion = runMultiViewFusionJs(mogeUnprojViews, solvViews, { sampleStep: 5, cloudStride: 3 });
+    cloudGroupMoge.add(buildPointCloudObject(mogeFusion.positions, mogeFusion.colors, 0.032));
+    cloudGroupMogeNormals.add(buildPointCloudObject(mogeFusion.positions, mogeFusion.normalColors, 0.032));
+    cloudDataByMode.moge = { positions: mogeFusion.positions, colors: mogeFusion.colors };
+    cloudDataByMode.mogeNormals = { positions: mogeFusion.positions, colors: mogeFusion.normalColors };
 
     // Solv3R raw points + blue frustums scaled into unified metric frame
-    const gScale = mogeFusion ? mogeFusion.globalMetricScale : moge3Fusion.globalMetricScale;
+    const gScale = mogeFusion.globalMetricScale;
     const solvPosAll = [], solvColAll = [];
     for (let s = 0; s < S; s++) {
       const sv = solvViews[s];
@@ -2062,31 +1784,14 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
         },
       }));
       const evalCol = evaluateSolv3rVsColmap(solvMetricViews, colmapGt);
-      let sfmPosV = null;
-      let colDataM2 = null;
-      let colDataM3 = null;
-      if (runMoge2) {
-        colDataM2 = buildColmapMogeAndSfm(mogeUnprojViews, colmapGt, evalCol, 3, true);
-        sfmPosV = colDataM2.sfmPosV;
-        cloudGroupColmapMoge.add(buildPointCloudObject(colDataM2.colMogePos, colDataM2.colMogeCol, 0.032));
-        cloudDataByMode.colmapMoge = { positions: colDataM2.colMogePos, colors: colDataM2.colMogeCol };
-        colmapOverlayGroup.add(buildPointCloudObject(colDataM2.sfmPosV, colDataM2.sfmCol, 0.024));
-      }
-      if (runMoge3) {
-        colDataM3 = buildColmapMogeAndSfm(moge3UnprojViews, colmapGt, evalCol, 3, !runMoge2);
-        if (!sfmPosV) {
-          sfmPosV = colDataM3.sfmPosV;
-          colmapOverlayGroup.add(buildPointCloudObject(colDataM3.sfmPosV, colDataM3.sfmCol, 0.024));
-        }
-        cloudGroupColmapMoge3.add(buildPointCloudObject(colDataM3.colMogePos, colDataM3.colMogeCol, 0.032));
-        cloudDataByMode.colmapMoge3 = { positions: colDataM3.colMogePos, colors: colDataM3.colMogeCol };
-      }
+      const colDataM2 = buildColmapMogeAndSfm(mogeUnprojViews, colmapGt, evalCol, 3, true);
+      const sfmPosV = colDataM2.sfmPosV;
+      cloudGroupColmapMoge.add(buildPointCloudObject(colDataM2.colMogePos, colDataM2.colMogeCol, 0.032));
+      cloudDataByMode.colmapMoge = { positions: colDataM2.colMogePos, colors: colDataM2.colMogeCol };
+      colmapOverlayGroup.add(buildPointCloudObject(colDataM2.sfmPosV, colDataM2.sfmCol, 0.024));
 
-      const mogeSfmMedCm = runMoge2 ? measureCloudToSfmMedianCm(mogeFusion.positions, sfmPosV) : null;
-      const colMogeSfmMedCm = runMoge2 ? measureCloudToSfmMedianCm(colDataM2.colMogePos, sfmPosV) : null;
-      const moge3SfmMedCm = runMoge3 ? measureCloudToSfmMedianCm(moge3Fusion.positions, sfmPosV) : null;
-      const colMoge3SfmMedCm = runMoge3 ? measureCloudToSfmMedianCm(colDataM3.colMogePos, sfmPosV) : null;
-      const dp2SfmMedCm = dp2Fusion ? measureCloudToSfmMedianCm(dp2Fusion.positions, sfmPosV) : null;
+      const mogeSfmMedCm = measureCloudToSfmMedianCm(mogeFusion.positions, sfmPosV);
+      const colMogeSfmMedCm = measureCloudToSfmMedianCm(colDataM2.colMogePos, sfmPosV);
 
       colmapEvalReport = {
         selected_ranks: colmapGt.selected_ranks,
@@ -2096,92 +1801,51 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
         rot_err_median_deg: Number(evalCol.rotMedDeg.toFixed(2)),
         rot_err_max_deg: Number(evalCol.rotMaxDeg.toFixed(2)),
         solv3r_to_colmap_scale: Number(evalCol.simCol.scale.toFixed(4)),
-        colmap_per_moge_meter: Number((colDataM2 || colDataM3).colmapPerMogeM.toFixed(4)),
-        moge2_solv3r_vs_sfm_med_cm: mogeSfmMedCm !== null ? Number(mogeSfmMedCm.toFixed(2)) : null,
-        moge2_colmap_gt_vs_sfm_med_cm: colMogeSfmMedCm !== null ? Number(colMogeSfmMedCm.toFixed(2)) : null,
-        moge3_solv3r_vs_sfm_med_cm: moge3SfmMedCm !== null ? Number(moge3SfmMedCm.toFixed(2)) : null,
-        moge3_colmap_gt_vs_sfm_med_cm: colMoge3SfmMedCm !== null ? Number(colMoge3SfmMedCm.toFixed(2)) : null,
-        dp2_solv3r_vs_sfm_med_cm: dp2SfmMedCm !== null ? Number(dp2SfmMedCm.toFixed(2)) : null,
-        colmap_moge_point_count: (colDataM2 || colDataM3).colMogePos.length / 3,
+        colmap_per_moge_meter: Number(colDataM2.colmapPerMogeM.toFixed(4)),
+        moge2_solv3r_vs_sfm_med_cm: Number(mogeSfmMedCm.toFixed(2)),
+        moge2_colmap_gt_vs_sfm_med_cm: Number(colMogeSfmMedCm.toFixed(2)),
+        colmap_moge_point_count: colDataM2.colMogePos.length / 3,
       };
       document.getElementById("mColmapPose").textContent = `ATE=${colmapEvalReport.ate_pct_span}% | rot=${colmapEvalReport.rot_err_median_deg}°`;
-      const sfmParts = [
-        mogeSfmMedCm !== null ? `M2:${mogeSfmMedCm.toFixed(1)}` : null,
-        moge3SfmMedCm !== null ? `M3:${moge3SfmMedCm.toFixed(1)}` : null,
-        dp2SfmMedCm !== null ? `DP2:${dp2SfmMedCm.toFixed(1)}` : null,
-      ].filter(Boolean);
-      document.getElementById("mColmapSfm").textContent = `${sfmParts.join(" / ")} cm`;
-      modeColmapMogeBtn.disabled = !runMoge2;
-      modeColmapMoge3Btn.disabled = !runMoge3;
+      document.getElementById("mColmapSfm").textContent = `${mogeSfmMedCm.toFixed(1)} cm (GT ${colMogeSfmMedCm.toFixed(1)} cm)`;
+      modeColmapMogeBtn.disabled = false;
       toggleColmapOverlayBtn.disabled = false;
     } else {
       document.getElementById("mColmapPose").textContent = "Custom (no GT)";
       document.getElementById("mColmapSfm").textContent = "—";
       modeColmapMogeBtn.disabled = true;
-      modeColmapMoge3Btn.disabled = true;
       toggleColmapOverlayBtn.disabled = true;
     }
 
-    fitCameraToCloud((mogeFusion || moge3Fusion).positions);
+    fitCameraToCloud(mogeFusion.positions);
 
     const msAlign = performance.now() - tAlign0;
     const msTotal = performance.now() - tStart;
-    const nMoge = mogeFusion ? mogeFusion.positions.length / 3 : 0;
-    const nMoge3 = moge3Fusion ? moge3Fusion.positions.length / 3 : 0;
-    const nDp2 = dp2Fusion ? dp2Fusion.positions.length / 3 : 0;
+    const nMoge = mogeFusion.positions.length / 3;
     const nSolv = solvPosArr.length / 3;
 
-    document.getElementById("mMogeRes").textContent = mogeFusion
-      ? `${mogeFusion.stageAMedianCm.toFixed(1)}->${mogeFusion.stageBMedianCm.toFixed(1)}->${mogeFusion.stageCMedianCm.toFixed(2)} cm`
-      : "—";
-    document.getElementById("mMoge3Res").textContent = moge3Fusion
-      ? `${moge3Fusion.stageAMedianCm.toFixed(1)}->${moge3Fusion.stageBMedianCm.toFixed(1)}->${moge3Fusion.stageCMedianCm.toFixed(2)} cm`
-      : "—";
-    document.getElementById("mDp2Res").textContent = dp2Fusion
-      ? `${dp2Fusion.stageAMedianCm.toFixed(1)}->${dp2Fusion.stageBMedianCm.toFixed(1)}->${dp2Fusion.stageCMedianCm.toFixed(2)} cm`
-      : "—";
-    document.getElementById("mTiming").textContent = `${(msSolvTotal / 1000).toFixed(2)} / ${(msMoge / 1000).toFixed(2)} / ${(msMoge3 / 1000).toFixed(2)} / ${(msDp2 / 1000).toFixed(2)}s`;
-    document.getElementById("mPts").textContent = `${nMoge.toLocaleString()} / ${nMoge3.toLocaleString()} / ${nDp2.toLocaleString()}`;
+    document.getElementById("mMogeRes").textContent =
+      `${mogeFusion.stageAMedianCm.toFixed(1)}->${mogeFusion.stageBMedianCm.toFixed(1)}->${mogeFusion.stageCMedianCm.toFixed(2)} cm`;
+    document.getElementById("mTiming").textContent = `${(msSolvTotal / 1000).toFixed(2)} / ${(msMoge / 1000).toFixed(2)} / ${(msAlign / 1000).toFixed(2)}s`;
+    document.getElementById("mPts").textContent = `${nMoge.toLocaleString()} / ${nSolv.toLocaleString()}`;
 
     const epTag = allWebGpu ? backendLabel : "Fallback";
     const gtTagM2 = colmapEvalReport && colmapEvalReport.moge2_solv3r_vs_sfm_med_cm !== null
       ? ` | SfM:${colmapEvalReport.moge2_solv3r_vs_sfm_med_cm}cm | ATE:${colmapEvalReport.ate_pct_span}%`
       : "";
-    const gtTagM3 = colmapEvalReport && colmapEvalReport.moge3_solv3r_vs_sfm_med_cm !== null
-      ? ` | SfM:${colmapEvalReport.moge3_solv3r_vs_sfm_med_cm}cm | ATE:${colmapEvalReport.ate_pct_span}%`
-      : "";
-    viewHudLabels.moge = mogeFusion
-      ? `MoGe-2 + Solv3R Stage-C (${nMoge.toLocaleString()} pts) | ${epTag} | X-View:${mogeFusion.stageCMedianCm.toFixed(2)}cm${gtTagM2}`
-      : "MoGe-2 skipped";
+    viewHudLabels.moge = `MoGe-2 + Solv3R Stage-C (${nMoge.toLocaleString()} pts) | ${epTag} | X-View:${mogeFusion.stageCMedianCm.toFixed(2)}cm${gtTagM2}`;
     viewHudLabels.colmapMoge = colmapEvalReport && colmapEvalReport.moge2_colmap_gt_vs_sfm_med_cm !== null
       ? `MoGe-2 + COLMAP GT | Ref SfM:${colmapEvalReport.moge2_colmap_gt_vs_sfm_med_cm}cm`
       : "No COLMAP GT";
-    viewHudLabels.mogeNormals = mogeFusion
-      ? `MoGe-2 World Normals (${nMoge.toLocaleString()} pts) | ${epTag} | X-View:${mogeFusion.stageCMedianCm.toFixed(2)}cm`
-      : "MoGe-2 skipped";
-    viewHudLabels.moge3 = moge3Fusion
-      ? `MoGe-3 Hybrid + Solv3R (${nMoge3.toLocaleString()} pts) | ${backendLabel}/${moge3WorkerMeta.executionMode} | X-View:${moge3Fusion.stageCMedianCm.toFixed(2)}cm${gtTagM3}`
-      : "MoGe-3 skipped";
-    viewHudLabels.colmapMoge3 = colmapEvalReport && colmapEvalReport.moge3_colmap_gt_vs_sfm_med_cm !== null
-      ? `MoGe-3 + COLMAP GT | Ref SfM:${colmapEvalReport.moge3_colmap_gt_vs_sfm_med_cm}cm`
-      : "No COLMAP GT";
-    viewHudLabels.moge3Normals = moge3Fusion
-      ? `MoGe-3 World Normals (${nMoge3.toLocaleString()} pts) | ${moge3WorkerMeta.executionMode} | X-View:${moge3Fusion.stageCMedianCm.toFixed(2)}cm`
-      : "MoGe-3 skipped";
-    viewHudLabels.dp2 = dp2Fusion
-      ? `DP2-S + Solv3R Stage-C (${nDp2.toLocaleString()} pts) | ${epTag} | X-View:${dp2Fusion.stageCMedianCm.toFixed(2)}cm | f=${fPxDp2.toFixed(0)}px`
-      : "DP2-S skipped";
+    viewHudLabels.mogeNormals = `MoGe-2 World Normals (${nMoge.toLocaleString()} pts) | ${epTag} | X-View:${mogeFusion.stageCMedianCm.toFixed(2)}cm`;
     viewHudLabels.solv = `Solv3R Pinhole Unproj (${nSolv.toLocaleString()} pts) | ${epTag} | Scale:${gScale.toFixed(2)} m/u`;
 
-    setActiveCloudMode(runMoge2 ? "moge" : "moge3");
-    modeMogeBtn.disabled = !runMoge2;
-    modeMogeNormalsBtn.disabled = !runMoge2;
-    modeMoge3Btn.disabled = !runMoge3;
-    modeMoge3NormalsBtn.disabled = !runMoge3;
-    modeDp2Btn.disabled = !runDp2;
+    setActiveCloudMode("moge");
+    modeMogeBtn.disabled = false;
+    modeMogeNormalsBtn.disabled = false;
     modeSolvBtn.disabled = false;
     setStatus("Done", "ok");
-    updateDownloadProgress("All models ready.");
+    updateDownloadProgress("MoGe-2 + Solv3R models ready.");
 
     renderer.render(scene, camera);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -2190,7 +1854,7 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
     window.__webgpuReport = {
       adapter,
       backend: activeBackend,
-      mode: urlMode,
+      mode: "moge2",
       model_source: modelOpts.source,
       hf_repo: modelOpts.hfRepo,
       sessions: sessionsSummary,
@@ -2204,60 +1868,28 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
         solv3r_calls: Number(msSolvStep.toFixed(2)),
         solv3r_decode: Number(msSolvDec.toFixed(2)),
         moge2_vits_4views: Number(msMoge.toFixed(2)),
-        moge3_hybrid_4views: Number(msMoge3.toFixed(2)),
-        depthpro2s_fov_and_depth: Number(msDp2.toFixed(2)),
         js_stageABC_align: Number(msAlign.toFixed(2)),
         total_end_to_end: Number(msTotal.toFixed(2)),
       },
       solver_call_deltas: callDeltas,
-      moge2: mogeFusion
-        ? {
-            fov_x_deg: mogeFovX,
-            fov_y_deg: mogeFovY,
-            shifts: mogeShifts,
-            metric_scales: mogeMetricScales,
-            init_sim3_scales: mogeFusion.initSim3Scales,
-            stageA_median_cm: Number(mogeFusion.stageAMedianCm.toFixed(2)),
-            stageB_median_cm: Number(mogeFusion.stageBMedianCm.toFixed(2)),
-            stageC_median_cm: Number(mogeFusion.stageCMedianCm.toFixed(2)),
-            fused_point_count: nMoge,
-          }
-        : null,
-      moge3: moge3Fusion
-        ? {
-            executionMode: moge3WorkerMeta.executionMode,
-            zero_cpu_roundtrip: moge3WorkerMeta.executionMode === "coresident",
-            per_view_infer_ms: moge3WorkerMeta.perViewMs,
-            fov_x_deg: moge3FovX,
-            fov_y_deg: moge3FovY,
-            shifts: moge3Shifts,
-            metric_scales: moge3MetricScales,
-            init_sim3_scales: moge3Fusion.initSim3Scales,
-            stageA_median_cm: Number(moge3Fusion.stageAMedianCm.toFixed(2)),
-            stageB_median_cm: Number(moge3Fusion.stageBMedianCm.toFixed(2)),
-            stageC_median_cm: Number(moge3Fusion.stageCMedianCm.toFixed(2)),
-            fused_point_count: nMoge3,
-          }
-        : null,
-      depthpro2s: dp2Fusion
-        ? {
-            vfov_deg: Number(vfovDegDp2.toFixed(3)),
-            f_px_dp2: Number(fPxDp2.toFixed(2)),
-            init_sim3_scales: dp2Fusion.initSim3Scales,
-            stageA_median_cm: Number(dp2Fusion.stageAMedianCm.toFixed(2)),
-            stageB_median_cm: Number(dp2Fusion.stageBMedianCm.toFixed(2)),
-            stageC_median_cm: Number(dp2Fusion.stageCMedianCm.toFixed(2)),
-            fused_point_count: nDp2,
-          }
-        : null,
+      moge2: {
+        fov_x_deg: mogeFovX,
+        fov_y_deg: mogeFovY,
+        shifts: mogeShifts,
+        metric_scales: mogeMetricScales,
+        init_sim3_scales: mogeFusion.initSim3Scales,
+        stageA_median_cm: Number(mogeFusion.stageAMedianCm.toFixed(2)),
+        stageB_median_cm: Number(mogeFusion.stageBMedianCm.toFixed(2)),
+        stageC_median_cm: Number(mogeFusion.stageCMedianCm.toFixed(2)),
+        fused_point_count: nMoge,
+      },
       solv3r_point_count: nSolv,
       canvasDataUrl,
     };
     window.__prototypeDone = true;
-    const activeFusion = mogeFusion || moge3Fusion;
     log(
-      `COMPLETE in ${(msTotal / 1000).toFixed(2)}s | initScales=[${activeFusion.initSim3Scales.join(",")}] | ` +
-      `Stage A->B->C=${activeFusion.stageAMedianCm.toFixed(1)}->${activeFusion.stageBMedianCm.toFixed(1)}->${activeFusion.stageCMedianCm.toFixed(2)}cm`
+      `COMPLETE in ${(msTotal / 1000).toFixed(2)}s | initScales=[${mogeFusion.initSim3Scales.join(",")}] | ` +
+      `Stage A->B->C=${mogeFusion.stageAMedianCm.toFixed(1)}->${mogeFusion.stageBMedianCm.toFixed(1)}->${mogeFusion.stageCMedianCm.toFixed(2)}cm`
     );
     return window.__webgpuReport;
   } catch (err) {
@@ -2274,10 +1906,6 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
 modeMogeBtn.addEventListener("click", () => setActiveCloudMode("moge"));
 modeColmapMogeBtn.addEventListener("click", () => setActiveCloudMode("colmapMoge"));
 modeMogeNormalsBtn.addEventListener("click", () => setActiveCloudMode("mogeNormals"));
-modeMoge3Btn.addEventListener("click", () => setActiveCloudMode("moge3"));
-modeColmapMoge3Btn.addEventListener("click", () => setActiveCloudMode("colmapMoge3"));
-modeMoge3NormalsBtn.addEventListener("click", () => setActiveCloudMode("moge3Normals"));
-modeDp2Btn.addEventListener("click", () => setActiveCloudMode("dp2"));
 modeSolvBtn.addEventListener("click", () => setActiveCloudMode("solv"));
 toggleColmapOverlayBtn.addEventListener("click", () => {
   colmapOverlayGroup.visible = !colmapOverlayGroup.visible;
@@ -2313,7 +1941,7 @@ fileInput.addEventListener("change", (ev) => {
     customUrls = files.map((f) => URL.createObjectURL(f));
     runPipeline(customUrls, false).catch(() => {});
   } else if (files.length > 0) {
-    log("Please select exactly 4 images for this 4-view Solv3R + MoGe-2 / MoGe-3 / DP2-S WebGPU graph.");
+    log("Please select exactly 4 images for this 4-view Solv3R + MoGe-2 WebGPU reconstruction.");
   }
 });
 
@@ -2322,8 +1950,8 @@ runBtn.addEventListener("click", () =>
 );
 
 window.SOLV3R_AGENT_API = {
-  version: "1.2.1",
-  skillUrl: "./skills/solv3r-moge-dp2-webgpu/SKILL.md",
+  version: "2.0.0",
+  skillUrl: "./skills/solv3r-moge2-webgpu/SKILL.md",
   getCapabilities: async () => ({
     webgpu: Boolean(navigator.gpu),
     crossOriginIsolated: Boolean(window.crossOriginIsolated),
@@ -2331,12 +1959,12 @@ window.SOLV3R_AGENT_API = {
     activeBackend: backendSelect?.value || "litert",
     modelSource: modelSourceSelect?.value || "hf",
     hfRepo: normalizeHfRepo(hfRepoInput?.value || DEFAULT_HF_REPO),
-    activeMode: pipelineModeSelect?.value || "moge2",
+    activeMode: "moge2",
     viewMode: activeViewMode,
   }),
   setBackend: (backend) => {
     if (backendSelect) backendSelect.value = backend === "litert" ? "litert" : "onnx";
-    return backendSelect?.value || "onnx";
+    return backendSelect?.value || "litert";
   },
   setModelSource: (source, hfRepo = DEFAULT_HF_REPO) => {
     if (modelSourceSelect) modelSourceSelect.value = source === "hf" ? "hf" : "local";
@@ -2349,7 +1977,8 @@ window.SOLV3R_AGENT_API = {
     return await runPipeline(urls, isDef, opts);
   },
   setViewMode: (view) => {
-    setActiveCloudMode(view);
+    const allowed = new Set(["moge", "colmapMoge", "mogeNormals", "solv"]);
+    setActiveCloudMode(allowed.has(view) ? view : "moge");
     return activeViewMode;
   },
   getReport: () => window.__webgpuReport || null,
