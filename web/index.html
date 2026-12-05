@@ -122,6 +122,8 @@
       text-decoration: none;
     }
     select, input.text-in {
+      min-width: 0;
+      max-width: 100%;
       background: #020617;
       color: var(--text);
       border: 1px solid #334155;
@@ -302,13 +304,13 @@
       <div class="card">
         <h3>Runtime Backend &amp; Model Host</h3>
         <div class="row-compact">
-          <select id="backendSelect" title="Solv3R + MoGe-2 inference runtime" style="flex:1;">
-            <option value="litert">LiteRT WebGPU (Compact INT8 · 164 MB)</option>
-            <option value="onnx">ONNX WebGPU (FP16 · 309 MB)</option>
+          <select id="backendSelect" title="Solv3R + MoGe-2 inference runtime" style="flex:1.15;">
+            <option value="litert">LiteRT WebGPU (164 MB)</option>
+            <option value="onnx">ONNX WebGPU (309 MB)</option>
           </select>
-          <select id="modelSourceSelect" title="Model weights source" style="flex:0.9;">
+          <select id="modelSourceSelect" title="Model weights source" style="flex:0.85;">
             <option value="local">Local (./models/)</option>
-            <option value="hf">Hugging Face Hub</option>
+            <option value="hf">Hugging Face</option>
           </select>
         </div>
         <div class="row-compact">
