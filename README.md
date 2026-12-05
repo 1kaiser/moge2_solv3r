@@ -10,7 +10,7 @@ Client-side 4-view metric 3D reconstruction powered by **Solv3R + MoGe-2 ViT-S**
 
 1. **Compact All-LiteRT WebGPU (`backend=litert`, default hosted mode):** Phased GPU-resident Solv3R (`89.80 MB` encoder, `15.54 MB` loop step ×16 calls, `18.18 MB` decoder) paired with MoGe-2 ViT-S INT8 (`40.70 MB`) inside a dedicated ES-module Web Worker (`@litertjs/core@2.6.0`, **`164.22 MB` total** cached via Browser Cache API).
 2. **ONNX WebGPU FP16 (`backend=onnx`):** Runs Solv3R (`236.84 MB` + tokens) and MoGe-2 ViT-S (`72.04 MB`, `308.88 MB` total) via `onnxruntime-web@1.21.0`.
-3. **Exact `4:3` Center-Cropping & Close-Range Adaptive Stage A → B → C Alignment:** Center-crops mixed portrait/landscape uploads to `4:3` prior to resizing, retains near-field geometry down to `MIN_DEPTH_M = 0.03` m, recovers focal lengths and depth shifts in JavaScript, aligns multi-view scale via 6-iteration Huber IRLS `Sim(3)` + `18×24` smooth grid warping (`sceneSpan >= 0.15` m, `ovRad >= 0.035` m), renders in Three.js with optional 4-view COLMAP SfM overlay, and exports binary `.ply` point clouds.
+3. **Exact `4:3` Center-Cropping, Close-Range Alignment & UV-Textured `.glb` Export (`v2.1.0`):** Center-crops mixed portrait/landscape uploads to `4:3` prior to resizing, retains near-field geometry down to `MIN_DEPTH_M = 0.03` m, aligns multi-view scale via 6-iteration Huber IRLS `Sim(3)` + `18×24` smooth grid warping (`sceneSpan >= 0.15` m, `ovRad >= 0.035` m), triangulates aligned per-view depth grids with 6-edge discontinuity pruning into UV-textured meshes in Three.js (`Textured Mesh` / `Point Cloud` toggle), and exports both binary glTF 2.0 `.glb` meshes and `.ply` point clouds.
 
 ## Local Development
 

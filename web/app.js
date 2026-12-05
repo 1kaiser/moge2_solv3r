@@ -8,7 +8,12 @@ import {
   normalizeHfRepo,
   resolveModelUrl,
 } from "./model_registry.js";
-import { buildPointCloudPlyBinary } from "./geometry_utils.js";
+import {
+  buildPointCloudPlyBinary,
+  buildTexturedMultiViewGlbBinary,
+  sampleGridWarp,
+  triangulateAlignedDepthGrid,
+} from "./geometry_utils.js";
 
 let SOLV_H = 378;
 let SOLV_W = 504;
@@ -36,6 +41,8 @@ const modeMogeNormalsBtn = document.getElementById("modeMogeNormalsBtn");
 const modeSolvBtn = document.getElementById("modeSolvBtn");
 const toggleColmapOverlayBtn = document.getElementById("toggleColmapOverlayBtn");
 const exportPlyBtn = document.getElementById("exportPlyBtn");
+const toggleRenderStyleBtn = document.getElementById("toggleRenderStyleBtn");
+const exportGlbBtn = document.getElementById("exportGlbBtn");
 const fileInput = document.getElementById("fileInput");
 const refsBtn = document.getElementById("refsBtn");
 const refsModal = document.getElementById("refsModal");
@@ -82,6 +89,8 @@ const renderer = new THREE.WebGLRenderer({
   preserveDrawingBuffer: true,
 });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NoToneMapping;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xf8fafc);
 
@@ -92,21 +101,36 @@ controls.enableDamping = true;
 
 const gridHelper = new THREE.GridHelper(12, 24, 0xcbd5e1, 0xe2e8f0);
 scene.add(gridHelper);
+const hemiLight = new THREE.HemisphereLight(0xffffff, 0xcbd5e1, 0.85);
+scene.add(hemiLight);
+const keyLight = new THREE.DirectionalLight(0xffffff, 0.75);
+keyLight.position.set(4, 6, 5);
+scene.add(keyLight);
+const fillLight = new THREE.DirectionalLight(0xe2e8f0, 0.35);
+fillLight.position.set(-4, 3, -5);
+scene.add(fillLight);
 
 const cloudGroupMoge = new THREE.Group();
+const meshGroupMoge = new THREE.Group();
 const cloudGroupColmapMoge = new THREE.Group();
+const meshGroupColmapMoge = new THREE.Group();
 const cloudGroupMogeNormals = new THREE.Group();
 const cloudGroupSolv = new THREE.Group();
 const solvFrustumGroup = new THREE.Group();
 const colmapOverlayGroup = new THREE.Group();
 
+cloudGroupMoge.visible = false;
+meshGroupMoge.visible = false;
 cloudGroupColmapMoge.visible = false;
+meshGroupColmapMoge.visible = false;
 cloudGroupMogeNormals.visible = false;
 cloudGroupSolv.visible = false;
 colmapOverlayGroup.visible = true;
 
 scene.add(cloudGroupMoge);
+scene.add(meshGroupMoge);
 scene.add(cloudGroupColmapMoge);
+scene.add(meshGroupColmapMoge);
 scene.add(cloudGroupMogeNormals);
 scene.add(cloudGroupSolv);
 scene.add(solvFrustumGroup);
@@ -120,7 +144,23 @@ const viewHudLabels = {
 };
 
 let cloudDataByMode = {};
+let texturedMeshByMode = {};
 let activeViewMode = "moge";
+let renderStyle = "mesh";
+
+function disposeGroup(group) {
+  group.traverse((obj) => {
+    if (obj.geometry) obj.geometry.dispose();
+    if (obj.material) {
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m.map) m.map.dispose();
+        m.dispose();
+      }
+    }
+  });
+  group.clear();
+}
 
 function resizeThree() {
   const rect = sceneCanvas.parentElement.getBoundingClientRect();
@@ -251,7 +291,7 @@ async function loadImageElement(src) {
   return img;
 }
 
-function drawResizedPixels(img, w, h) {
+function drawResizedCanvas(img, w, h) {
   const c = document.createElement("canvas");
   c.width = w;
   c.height = h;
@@ -273,7 +313,23 @@ function drawResizedPixels(img, w, h) {
     }
   }
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, w, h);
+  return { canvas: c, ctx, cropW: sw, cropH: sh };
+}
+
+function drawResizedPixels(img, w, h) {
+  const { ctx } = drawResizedCanvas(img, w, h);
   return ctx.getImageData(0, 0, w, h).data;
+}
+
+function canvasToJpegBytes(canvas, quality = 0.90) {
+  const dataUrl = canvas.toDataURL("image/jpeg", quality);
+  const b64 = dataUrl.split(",")[1] || "";
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return bytes;
 }
 
 function imageToTensors(img) {
@@ -320,7 +376,24 @@ function imageToTensors(img) {
     mogeRgbU8[3 * i + 2] = dMOut[4 * i + 2];
   }
 
-  return { solvChw, solvNhwc, solvRgbU8, mogeInChw, mogeRgbU8, mogeInNhwc };
+  const iw = img.naturalWidth || img.width || MOGE_OUT_W;
+  const ih = img.naturalHeight || img.height || MOGE_OUT_H;
+  const cropW = iw / Math.max(ih, 1) > 4.0 / 3.0 ? Math.round(ih * (4.0 / 3.0)) : iw;
+  const texW = Math.max(640, Math.min(1024, Math.round(cropW)));
+  const texH = Math.round((texW * 3) / 4);
+  const { canvas: mogeTexCanvas } = drawResizedCanvas(img, texW, texH);
+  const mogeTexJpegBytes = canvasToJpegBytes(mogeTexCanvas, 0.90);
+
+  return {
+    solvChw,
+    solvNhwc,
+    solvRgbU8,
+    mogeInChw,
+    mogeRgbU8,
+    mogeInNhwc,
+    mogeTexCanvas,
+    mogeTexJpegBytes,
+  };
 }
 
 function turboColor(t) {
@@ -793,6 +866,7 @@ function safeUnprojectMoGe2Gltf(points, normal, mask, metricScale, rgbU8, H, W) 
   const farCap = finiteDepths.length ? finiteDepths[Math.floor(finiteDepths.length * 0.985)] : 50.0;
 
   const validMask = new Uint8Array(N);
+  const ptsGridGltf = new Float32Array(N * 3);
   const ptsOut = [], normalsOut = [], colsOut = [], uvsOut = [];
 
   for (let y = 0; y < H; y++) {
@@ -818,8 +892,14 @@ function safeUnprojectMoGe2Gltf(points, normal, mask, metricScale, rgbU8, H, W) 
       const normDist = span > 1e-6 ? Math.abs(d - 0.5 * (dMax + dMin)) / (0.5 * span) : 1.0;
       if (relRange > 0.045 && normDist < 0.5) continue;
 
+      const gx = points[3 * idx] * metricScale;
+      const gy = -points[3 * idx + 1] * metricScale;
+      const gz = -d;
       validMask[idx] = 1;
-      ptsOut.push(points[3 * idx] * metricScale, -points[3 * idx + 1] * metricScale, -d);
+      ptsGridGltf[3 * idx] = gx;
+      ptsGridGltf[3 * idx + 1] = gy;
+      ptsGridGltf[3 * idx + 2] = gz;
+      ptsOut.push(gx, gy, gz);
       normalsOut.push(normal[3 * idx], -normal[3 * idx + 1], -normal[3 * idx + 2]);
       colsOut.push(rgbU8[3 * idx] / 255, rgbU8[3 * idx + 1] / 255, rgbU8[3 * idx + 2] / 255);
       uvsOut.push(W > 1 ? x / (W - 1) : 0.0, vNorm);
@@ -827,7 +907,7 @@ function safeUnprojectMoGe2Gltf(points, normal, mask, metricScale, rgbU8, H, W) 
   }
 
   return {
-    H, W, depthSafe, validMask, farCap, focal, shift, fovXDeg, fovYDeg, metricScale,
+    H, W, depthSafe, validMask, ptsGridGltf, farCap, focal, shift, fovXDeg, fovYDeg, metricScale,
     ptsCamGltf: new Float32Array(ptsOut),
     normalsCamGltf: new Float32Array(normalsOut),
     cols: new Float32Array(colsOut),
@@ -891,22 +971,6 @@ function smoothWarpGrid(gridD, gridW, gh, gw, sigma = 1.35, radius = 2) {
   return outD;
 }
 
-function sampleGridWarp(smoothD, gh, gw, u, v) {
-  const gx = Math.max(0, Math.min(gw - 1.0001, u * (gw - 1)));
-  const gy = Math.max(0, Math.min(gh - 1.0001, v * (gh - 1)));
-  const x0 = Math.floor(gx), y0 = Math.floor(gy);
-  const x1 = Math.min(gw - 1, x0 + 1), y1 = Math.min(gh - 1, y0 + 1);
-  const fx = gx - x0, fy = gy - y0;
-  const w00 = (1 - fx) * (1 - fy), w01 = fx * (1 - fy), w10 = (1 - fx) * fy, w11 = fx * fy;
-  const i00 = 3 * (y0 * gw + x0), i01 = 3 * (y0 * gw + x1);
-  const i10 = 3 * (y1 * gw + x0), i11 = 3 * (y1 * gw + x1);
-  return [
-    w00 * smoothD[i00] + w01 * smoothD[i01] + w10 * smoothD[i10] + w11 * smoothD[i11],
-    w00 * smoothD[i00 + 1] + w01 * smoothD[i01 + 1] + w10 * smoothD[i10 + 1] + w11 * smoothD[i11 + 1],
-    w00 * smoothD[i00 + 2] + w01 * smoothD[i01 + 2] + w10 * smoothD[i10 + 2] + w11 * smoothD[i11 + 2],
-  ];
-}
-
 // Unified Confidence-Filtered Stage A (Global Scale Lock) -> Stage B (6-Iter Cross-View IRLS Sim3) -> Stage C (18x24 Grid Warp)
 function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStride = 3 } = {}) {
   const S = unprojViews.length;
@@ -966,13 +1030,19 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
 
   const allPositions = [], allColors = [], allNormalColors = [];
   const dAList = [], dBList = [], dCList = [];
+  const viewTransforms = [];
 
   for (let s = 0; s < S; s++) {
     const uv = unprojViews[s];
     const simA = simAs[s];
-    const sM = simA.scale * globalMetricScale;
-    const tM = [simA.t[0] * globalMetricScale, simA.t[1] * globalMetricScale, simA.t[2] * globalMetricScale];
-    let Rcur = simA.R;
+    let sTot = simA.scale * globalMetricScale;
+    let tTot = [simA.t[0] * globalMetricScale, simA.t[1] * globalMetricScale, simA.t[2] * globalMetricScale];
+    let Rtot = [
+      [simA.R[0][0], simA.R[0][1], simA.R[0][2]],
+      [simA.R[1][0], simA.R[1][1], simA.R[1][2]],
+      [simA.R[2][0], simA.R[2][1], simA.R[2][2]],
+    ];
+    let viewSmoothD = null;
 
     const nTotal = uv.ptsCamGltf.length / 3;
     const subPos = [];
@@ -981,18 +1051,18 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
     for (let i = 0; i < nTotal; i += cloudStride) {
       const px = uv.ptsCamGltf[3 * i], py = uv.ptsCamGltf[3 * i + 1], pz = uv.ptsCamGltf[3 * i + 2];
       subPos.push(
-        sM * (Rcur[0][0] * px + Rcur[0][1] * py + Rcur[0][2] * pz) + tM[0],
-        sM * (Rcur[1][0] * px + Rcur[1][1] * py + Rcur[1][2] * pz) + tM[1],
-        sM * (Rcur[2][0] * px + Rcur[2][1] * py + Rcur[2][2] * pz) + tM[2]
+        sTot * (Rtot[0][0] * px + Rtot[0][1] * py + Rtot[0][2] * pz) + tTot[0],
+        sTot * (Rtot[1][0] * px + Rtot[1][1] * py + Rtot[1][2] * pz) + tTot[1],
+        sTot * (Rtot[2][0] * px + Rtot[2][1] * py + Rtot[2][2] * pz) + tTot[2]
       );
       subUvs.push(uv.uvs[2 * i], uv.uvs[2 * i + 1]);
       allColors.push(uv.cols[3 * i], uv.cols[3 * i + 1], uv.cols[3 * i + 2]);
       if (subNrm) {
         const nx = uv.normalsCamGltf[3 * i], ny = uv.normalsCamGltf[3 * i + 1], nz = uv.normalsCamGltf[3 * i + 2];
         subNrm.push(
-          Rcur[0][0] * nx + Rcur[0][1] * ny + Rcur[0][2] * nz,
-          Rcur[1][0] * nx + Rcur[1][1] * ny + Rcur[1][2] * nz,
-          Rcur[2][0] * nx + Rcur[2][1] * ny + Rcur[2][2] * nz
+          Rtot[0][0] * nx + Rtot[0][1] * ny + Rtot[0][2] * nz,
+          Rtot[1][0] * nx + Rtot[1][1] * ny + Rtot[1][2] * nz,
+          Rtot[2][0] * nx + Rtot[2][1] * ny + Rtot[2][2] * nz
         );
       }
     }
@@ -1052,6 +1122,13 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
         }
         if (wB.length >= 60) {
           const su = solveWeightedUmeyamaSim3(srcB, dstB, wB, [0.70, 1.45]);
+          sTot = su.scale * sTot;
+          Rtot = mulMat3(su.R, Rtot);
+          tTot = [
+            su.scale * (su.R[0][0] * tTot[0] + su.R[0][1] * tTot[1] + su.R[0][2] * tTot[2]) + su.t[0],
+            su.scale * (su.R[1][0] * tTot[0] + su.R[1][1] * tTot[1] + su.R[1][2] * tTot[2]) + su.t[1],
+            su.scale * (su.R[2][0] * tTot[0] + su.R[2][1] * tTot[1] + su.R[2][2] * tTot[2]) + su.t[2],
+          ];
           for (let i = 0; i < nSub; i++) {
             const px = posCur[3 * i], py = posCur[3 * i + 1], pz = posCur[3 * i + 2];
             posCur[3 * i] = su.scale * (su.R[0][0] * px + su.R[0][1] * py + su.R[0][2] * pz) + su.t[0];
@@ -1091,6 +1168,7 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
         }
       }
       const smoothD = smoothWarpGrid(gridD, gridW, GH, GW, 1.35, 2);
+      viewSmoothD = smoothD;
       for (let i = 0; i < nSub; i++) {
         const [wx, wy, wz] = sampleGridWarp(smoothD, GH, GW, subUvs[2 * i], subUvs[2 * i + 1]);
         posCur[3 * i] += wx;
@@ -1111,6 +1189,8 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
       }
     }
 
+    viewTransforms.push({ sTot, Rtot, tTot, smoothD: viewSmoothD, gh: GH, gw: GW });
+
     for (let i = 0; i < nSub; i++) {
       allPositions.push(posCur[3 * i], posCur[3 * i + 1], posCur[3 * i + 2]);
       if (subNrm) {
@@ -1125,12 +1205,71 @@ function runMultiViewFusionJs(unprojViews, solvViews, { sampleStep = 5, cloudStr
     positions: new Float32Array(allPositions),
     colors: new Float32Array(allColors),
     normalColors: allNormalColors.length ? new Float32Array(allNormalColors) : null,
+    viewTransforms,
     globalMetricScale,
     initSim3Scales: initScales.map((v) => Number(v.toFixed(4))),
     stageAMedianCm: dAList.length ? medianOf(dAList) : 0,
     stageBMedianCm: dBList.length ? medianOf(dBList) : 0,
     stageCMedianCm: dCList.length ? medianOf(dCList) : 0,
   };
+}
+
+function buildTexturedMeshBundle(unprojViews, viewTransforms, frameInputs, meshStride = 2) {
+  const group = new THREE.Group();
+  const viewMeshes = [];
+  let totalVerts = 0;
+  let totalTris = 0;
+
+  for (let s = 0; s < unprojViews.length; s++) {
+    const uv = unprojViews[s];
+    const tr = viewTransforms[s];
+    const triMesh = triangulateAlignedDepthGrid(
+      {
+        name: `view_${s}_rgb`,
+        H: uv.H,
+        W: uv.W,
+        ptsGridGltf: uv.ptsGridGltf,
+        validMask: uv.validMask,
+        depthSafe: uv.depthSafe,
+        transform: tr,
+      },
+      { meshStride }
+    );
+    if (!triMesh.triangleCount) continue;
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute("position", new THREE.BufferAttribute(triMesh.positions, 3));
+    geom.setAttribute("normal", new THREE.BufferAttribute(triMesh.normals, 3));
+    geom.setAttribute("uv", new THREE.BufferAttribute(triMesh.uvs, 2));
+    geom.setIndex(new THREE.BufferAttribute(triMesh.indices, 1));
+    geom.computeBoundingSphere();
+
+    const tex = new THREE.CanvasTexture(frameInputs[s].mogeTexCanvas);
+    tex.flipY = false;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+
+    const mat = new THREE.MeshStandardMaterial({
+      map: tex,
+      roughness: 0.92,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    const meshObj = new THREE.Mesh(geom, mat);
+    meshObj.name = triMesh.name;
+    group.add(meshObj);
+
+    totalVerts += triMesh.vertexCount;
+    totalTris += triMesh.triangleCount;
+    viewMeshes.push({
+      ...triMesh,
+      imageBytes: frameInputs[s].mogeTexJpegBytes,
+      mimeType: "image/jpeg",
+    });
+  }
+
+  const glbBytes = viewMeshes.length ? buildTexturedMultiViewGlbBinary(viewMeshes) : null;
+  return { viewMeshes, group, totalVerts, totalTris, glbBytes };
 }
 
 function buildPointCloudObject(positions, colors, size = 0.032) {
@@ -1185,20 +1324,42 @@ function fitCameraToCloud(positions) {
   controls.update();
 }
 
+function updateViewportVisibility() {
+  const hasMeshForMode = Boolean(texturedMeshByMode[activeViewMode]?.glbBytes);
+  const useMesh = renderStyle === "mesh" && hasMeshForMode;
+
+  meshGroupMoge.visible = activeViewMode === "moge" && useMesh;
+  cloudGroupMoge.visible = activeViewMode === "moge" && !useMesh;
+  meshGroupColmapMoge.visible = activeViewMode === "colmapMoge" && useMesh;
+  cloudGroupColmapMoge.visible = activeViewMode === "colmapMoge" && !useMesh;
+  cloudGroupMogeNormals.visible = activeViewMode === "mogeNormals";
+  cloudGroupSolv.visible = activeViewMode === "solv";
+
+  if (toggleRenderStyleBtn) {
+    toggleRenderStyleBtn.disabled = !hasMeshForMode;
+    toggleRenderStyleBtn.classList.toggle("overlay-on", useMesh);
+    toggleRenderStyleBtn.textContent = renderStyle === "mesh" ? "Textured Mesh" : "Point Cloud";
+  }
+  if (exportPlyBtn) exportPlyBtn.disabled = !cloudDataByMode[activeViewMode];
+  if (exportGlbBtn) exportGlbBtn.disabled = !hasMeshForMode;
+}
+
 function setActiveCloudMode(mode) {
   activeViewMode = mode;
-  cloudGroupMoge.visible = mode === "moge";
-  cloudGroupColmapMoge.visible = mode === "colmapMoge";
-  cloudGroupMogeNormals.visible = mode === "mogeNormals";
-  cloudGroupSolv.visible = mode === "solv";
 
   modeMogeBtn.classList.toggle("active", mode === "moge");
   modeColmapMogeBtn.classList.toggle("active", mode === "colmapMoge");
   modeMogeNormalsBtn.classList.toggle("active", mode === "mogeNormals");
   modeSolvBtn.classList.toggle("active", mode === "solv");
-  if (exportPlyBtn) exportPlyBtn.disabled = !cloudDataByMode[mode];
+  updateViewportVisibility();
 
   if (viewHudLabels[mode]) viewportHud.textContent = viewHudLabels[mode];
+}
+
+function setRenderStyle(style) {
+  renderStyle = style === "cloud" ? "cloud" : "mesh";
+  updateViewportVisibility();
+  return renderStyle;
 }
 
 function evaluateSolv3rVsColmap(solvViews, colmapGt) {
@@ -1321,6 +1482,7 @@ function buildColmapMogeAndSfm(mogeUnprojViews, colmapGt, evalCol, cloudStride =
 
   // Place MoGe-2 camera-space clouds at exact COLMAP GT poses and transform into Viewer frame via invSim
   const colMogePosAll = [], colMogeColAll = [];
+  const colViewTransforms = [];
   for (let s = 0; s < S; s++) {
     const v = colmapGt.views[s];
     const c2wCv = v.c2w_opencv;
@@ -1344,6 +1506,7 @@ function buildColmapMogeAndSfm(mogeUnprojViews, colmapGt, evalCol, cloudStride =
     }
 
     const scViewer = colmapPerMogeM * invSim.scale;
+    colViewTransforms.push({ sTot: scViewer, Rtot: R_v, tTot: t_v, smoothD: null, gh: 18, gw: 24 });
     const uv = mogeUnprojViews[s];
     const nPts = uv.ptsCamGltf.length / 3;
     for (let i = 0; i < nPts; i += cloudStride) {
@@ -1363,6 +1526,7 @@ function buildColmapMogeAndSfm(mogeUnprojViews, colmapGt, evalCol, cloudStride =
     colMogePos: new Float32Array(colMogePosAll),
     colMogeCol: new Float32Array(colMogeColAll),
     colmapPerMogeM,
+    viewTransforms: colViewTransforms,
   };
 }
 
@@ -1711,16 +1875,19 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       ? `${nWebGpuSess}/${nTotalSess} ${backendLabel}`
       : `${nWebGpuSess}/${nTotalSess} Mixed`;
 
-    // Stage 3: Unprojection + Cross-View Stage A -> Stage B -> Stage C Alignment
-    setStatus("Running Stage A->B->C Cross-View Alignment...", "");
+    // Stage 3: Unprojection + Cross-View Stage A -> Stage B -> Stage C Alignment + UV-Textured Mesh Triangulation
+    setStatus("Running Stage A->B->C Alignment & Mesh...", "");
     const tAlign0 = performance.now();
-    cloudGroupMoge.clear();
-    cloudGroupColmapMoge.clear();
-    cloudGroupMogeNormals.clear();
-    cloudGroupSolv.clear();
-    solvFrustumGroup.clear();
-    colmapOverlayGroup.clear();
+    disposeGroup(cloudGroupMoge);
+    disposeGroup(meshGroupMoge);
+    disposeGroup(cloudGroupColmapMoge);
+    disposeGroup(meshGroupColmapMoge);
+    disposeGroup(cloudGroupMogeNormals);
+    disposeGroup(cloudGroupSolv);
+    disposeGroup(solvFrustumGroup);
+    disposeGroup(colmapOverlayGroup);
     cloudDataByMode = {};
+    texturedMeshByMode = {};
 
     const mogeUnprojViews = [];
     const mogeFovX = [], mogeFovY = [], mogeShifts = [], mogeMetricScales = [];
@@ -1740,6 +1907,12 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
     cloudGroupMogeNormals.add(buildPointCloudObject(mogeFusion.positions, mogeFusion.normalColors, 0.032));
     cloudDataByMode.moge = { positions: mogeFusion.positions, colors: mogeFusion.colors };
     cloudDataByMode.mogeNormals = { positions: mogeFusion.positions, colors: mogeFusion.normalColors };
+
+    const mogeMeshBundle = buildTexturedMeshBundle(mogeUnprojViews, mogeFusion.viewTransforms, frameInputs, 2);
+    if (mogeMeshBundle.glbBytes) {
+      meshGroupMoge.add(mogeMeshBundle.group);
+      texturedMeshByMode.moge = mogeMeshBundle;
+    }
 
     // Solv3R raw points + blue frustums scaled into unified metric frame
     const gScale = mogeFusion.globalMetricScale;
@@ -1788,6 +1961,11 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       const sfmPosV = colDataM2.sfmPosV;
       cloudGroupColmapMoge.add(buildPointCloudObject(colDataM2.colMogePos, colDataM2.colMogeCol, 0.032));
       cloudDataByMode.colmapMoge = { positions: colDataM2.colMogePos, colors: colDataM2.colMogeCol };
+      const colMeshBundle = buildTexturedMeshBundle(mogeUnprojViews, colDataM2.viewTransforms, frameInputs, 2);
+      if (colMeshBundle.glbBytes) {
+        meshGroupColmapMoge.add(colMeshBundle.group);
+        texturedMeshByMode.colmapMoge = colMeshBundle;
+      }
       colmapOverlayGroup.add(buildPointCloudObject(colDataM2.sfmPosV, colDataM2.sfmCol, 0.024));
 
       const mogeSfmMedCm = measureCloudToSfmMedianCm(mogeFusion.positions, sfmPosV);
@@ -1828,12 +2006,17 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
       `${mogeFusion.stageAMedianCm.toFixed(1)}->${mogeFusion.stageBMedianCm.toFixed(1)}->${mogeFusion.stageCMedianCm.toFixed(2)} cm`;
     document.getElementById("mTiming").textContent = `${(msSolvTotal / 1000).toFixed(2)} / ${(msMoge / 1000).toFixed(2)} / ${(msAlign / 1000).toFixed(2)}s`;
     document.getElementById("mPts").textContent = `${nMoge.toLocaleString()} / ${nSolv.toLocaleString()}`;
+    const mMeshEl = document.getElementById("mMesh");
+    if (mMeshEl) {
+      const glbMb = mogeMeshBundle.glbBytes ? (mogeMeshBundle.glbBytes.byteLength / 1e6).toFixed(1) : "0.0";
+      mMeshEl.textContent = `${mogeMeshBundle.totalVerts.toLocaleString()} / ${mogeMeshBundle.totalTris.toLocaleString()} (${glbMb} MB)`;
+    }
 
     const epTag = allWebGpu ? backendLabel : "Fallback";
     const gtTagM2 = colmapEvalReport && colmapEvalReport.moge2_solv3r_vs_sfm_med_cm !== null
       ? ` | SfM:${colmapEvalReport.moge2_solv3r_vs_sfm_med_cm}cm | ATE:${colmapEvalReport.ate_pct_span}%`
       : "";
-    viewHudLabels.moge = `MoGe-2 + Solv3R Stage-C (${nMoge.toLocaleString()} pts) | ${epTag} | X-View:${mogeFusion.stageCMedianCm.toFixed(2)}cm${gtTagM2}`;
+    viewHudLabels.moge = `MoGe-2 + Solv3R Stage-C (${mogeMeshBundle.totalTris.toLocaleString()} tris · ${nMoge.toLocaleString()} pts) | ${epTag} | X-View:${mogeFusion.stageCMedianCm.toFixed(2)}cm${gtTagM2}`;
     viewHudLabels.colmapMoge = colmapEvalReport && colmapEvalReport.moge2_colmap_gt_vs_sfm_med_cm !== null
       ? `MoGe-2 + COLMAP GT | Ref SfM:${colmapEvalReport.moge2_colmap_gt_vs_sfm_med_cm}cm`
       : "No COLMAP GT";
@@ -1882,6 +2065,9 @@ async function runPipeline(imageUrls, isDefaultSample = true, overrideOpts = {})
         stageB_median_cm: Number(mogeFusion.stageBMedianCm.toFixed(2)),
         stageC_median_cm: Number(mogeFusion.stageCMedianCm.toFixed(2)),
         fused_point_count: nMoge,
+        textured_mesh_vertices: mogeMeshBundle.totalVerts,
+        textured_mesh_triangles: mogeMeshBundle.totalTris,
+        textured_glb_bytes: mogeMeshBundle.glbBytes ? mogeMeshBundle.glbBytes.byteLength : 0,
       },
       solv3r_point_count: nSolv,
       canvasDataUrl,
@@ -1927,6 +2113,20 @@ exportPlyBtn?.addEventListener("click", () => {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 });
+toggleRenderStyleBtn?.addEventListener("click", () => {
+  setRenderStyle(renderStyle === "mesh" ? "cloud" : "mesh");
+});
+exportGlbBtn?.addEventListener("click", () => {
+  const m = texturedMeshByMode[activeViewMode];
+  if (!m) return;
+  const glbBytes = m.glbBytes || buildTexturedMultiViewGlbBinary(m.viewMeshes);
+  const blob = new Blob([glbBytes], { type: "model/gltf-binary" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `solv3r_${activeViewMode}_textured.glb`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
 
 let customUrls = [
   "./sample_frames/frame_00.jpg",
@@ -1950,7 +2150,7 @@ runBtn.addEventListener("click", () =>
 );
 
 window.SOLV3R_AGENT_API = {
-  version: "2.0.0",
+  version: "2.1.0",
   skillUrl: "./skills/solv3r-moge2-webgpu/SKILL.md",
   getCapabilities: async () => ({
     webgpu: Boolean(navigator.gpu),
@@ -1961,6 +2161,7 @@ window.SOLV3R_AGENT_API = {
     hfRepo: normalizeHfRepo(hfRepoInput?.value || DEFAULT_HF_REPO),
     activeMode: "moge2",
     viewMode: activeViewMode,
+    renderStyle,
   }),
   setBackend: (backend) => {
     if (backendSelect) backendSelect.value = backend === "litert" ? "litert" : "onnx";
@@ -1981,11 +2182,17 @@ window.SOLV3R_AGENT_API = {
     setActiveCloudMode(allowed.has(view) ? view : "moge");
     return activeViewMode;
   },
+  setRenderStyle: (style) => setRenderStyle(style),
   getReport: () => window.__webgpuReport || null,
   exportPointCloudPly: (view = activeViewMode) => {
     const c = cloudDataByMode[view];
     if (!c) throw new Error(`No point cloud populated for view '${view}'`);
     return buildPointCloudPlyBinary(c.positions, c.colors);
+  },
+  exportTexturedMeshGlb: (view = activeViewMode) => {
+    const m = texturedMeshByMode[view];
+    if (!m) throw new Error(`No textured mesh populated for view '${view}'`);
+    return m.glbBytes || buildTexturedMultiViewGlbBinary(m.viewMeshes);
   },
   clearModelCache: async () => await clearModelCache(),
 };

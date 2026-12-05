@@ -13,8 +13,11 @@ import { startWebGpuServer } from "../web/server.js";
 import { DEFAULT_HF_REPO, MODEL_FILES, resolveModelUrl } from "../web/model_registry.js";
 import {
   buildPointCloudPlyBinary,
+  buildTexturedMultiViewGlbBinary,
   disambiguateMoGe2Outputs,
+  sampleGridWarp,
   splitSolv3rDepthAndConf,
+  triangulateAlignedDepthGrid,
 } from "../web/geometry_utils.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -147,7 +150,88 @@ function runPureJsUnitTests() {
   assert.equal(ply[headerEnd + 12], 255);
   assert.equal(ply[headerEnd + 13], 0);
   assert.equal(ply[headerEnd + 14], 128);
-  console.log("[UnitTest] model_registry (10 entries) + geometry_utils tests PASSED.");
+
+  // 4. sampleGridWarp + triangulateAlignedDepthGrid (discontinuity pruning & UV orientation)
+  const smoothD = new Float32Array(2 * 2 * 3);
+  smoothD.set([0, 0, 0, 1, 0, 0, 0, 2, 0, 1, 2, 0]);
+  const wPt = sampleGridWarp(smoothD, 2, 2, 0.5, 0.5);
+  assert(Math.abs(wPt[0] - 0.5) < 1e-4 && Math.abs(wPt[1] - 1.0) < 1e-4);
+
+  // Build 4x4 planar depth grid with 1 corner jumping +5m away so discontinuity quads drop cleanly
+  const gh = 4, gw = 4;
+  const ptsGrid = new Float32Array(gh * gw * 3);
+  const validGrid = new Uint8Array(gh * gw).fill(1);
+  const depthGrid = new Float32Array(gh * gw);
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const idx = y * gw + x;
+      const d = (x === 3 && y === 3) ? 6.0 : 1.0;
+      depthGrid[idx] = d;
+      ptsGrid[3 * idx] = x * 0.01;
+      ptsGrid[3 * idx + 1] = -y * 0.01;
+      ptsGrid[3 * idx + 2] = -d;
+    }
+  }
+  const meshA = triangulateAlignedDepthGrid(
+    {
+      name: "test_view_0",
+      H: gh,
+      W: gw,
+      ptsGridGltf: ptsGrid,
+      validMask: validGrid,
+      depthSafe: depthGrid,
+      transform: { sTot: 1.0, Rtot: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], tTot: [0, 0, 0], smoothD: null, gh: 2, gw: 2 },
+    },
+    { meshStride: 1 }
+  );
+  // 3x3 quads total minus bottom-right quad (which touches the +5m discontinuity corner) -> 8 quads = 16 tris
+  assert.equal(meshA.triangleCount, 16, `Expected 16 triangles after discontinuity pruning, got ${meshA.triangleCount}`);
+  assert.equal(meshA.vertexCount, 15, `Expected 15 compacted vertices, got ${meshA.vertexCount}`);
+  assert(meshA.indices instanceof Uint16Array);
+  for (let v = 0; v < meshA.vertexCount; v++) {
+    const nz = meshA.normals[3 * v + 2];
+    const u = meshA.uvs[2 * v], vv = meshA.uvs[2 * v + 1];
+    assert(Math.hypot(meshA.normals[3 * v], meshA.normals[3 * v + 1], nz) > 0.99);
+    assert(nz > 0.9, `Expected camera-facing +Z normal, got ${nz}`);
+    assert(u >= 0 && u <= 1 && vv >= 0 && vv <= 1);
+  }
+
+  // 5. buildTexturedMultiViewGlbBinary compliance test (2 views)
+  const fakeJpeg0 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  const fakeJpeg1 = new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x02, 0xff, 0xd9]);
+  const glbBytes = buildTexturedMultiViewGlbBinary([
+    { ...meshA, name: "view_0_rgb", imageBytes: fakeJpeg0, mimeType: "image/jpeg" },
+    { ...meshA, name: "view_1_rgb", imageBytes: fakeJpeg1, mimeType: "image/jpeg" },
+  ]);
+  const glbDv = new DataView(glbBytes.buffer, glbBytes.byteOffset, glbBytes.byteLength);
+  assert.equal(glbDv.getUint32(0, true), 0x46546c67, "Missing glTF magic header");
+  assert.equal(glbDv.getUint32(4, true), 2, "Expected glTF version 2");
+  assert.equal(glbDv.getUint32(8, true), glbBytes.byteLength, "GLB totalLength mismatch");
+  const jsonLen = glbDv.getUint32(12, true);
+  assert.equal(jsonLen % 4, 0, "JSON chunk not 4-byte aligned");
+  assert.equal(glbDv.getUint32(16, true), 0x4e4f534a, "Chunk 0 is not JSON");
+  const parsedGltf = JSON.parse(new TextDecoder().decode(glbBytes.subarray(20, 20 + jsonLen)));
+  const binOff = 20 + jsonLen;
+  const binLen = glbDv.getUint32(binOff, true);
+  assert.equal(binLen % 4, 0, "BIN chunk not 4-byte aligned");
+  assert.equal(glbDv.getUint32(binOff + 4, true), 0x004e4942, "Chunk 1 is not BIN");
+  assert.equal(binOff + 8 + binLen, glbBytes.byteLength, "GLB end offset mismatch");
+  assert.equal(parsedGltf.images.length, 2);
+  assert.equal(parsedGltf.textures.length, 2);
+  assert.equal(parsedGltf.materials.length, 2);
+  assert.equal(parsedGltf.meshes[0].primitives.length, 2);
+  for (const pr of parsedGltf.meshes[0].primitives) {
+    assert(pr.attributes.POSITION !== undefined);
+    assert(pr.attributes.NORMAL !== undefined);
+    assert(pr.attributes.TEXCOORD_0 !== undefined);
+    assert.equal(pr.attributes.COLOR_0, undefined, "Textured primitive must NOT contain COLOR_0");
+    const posAcc = parsedGltf.accessors[pr.attributes.POSITION];
+    assert(Array.isArray(posAcc.min) && Array.isArray(posAcc.max));
+  }
+  for (const im of parsedGltf.images) {
+    assert.equal(parsedGltf.bufferViews[im.bufferView].target, undefined, "Image bufferView must NOT set target");
+  }
+  console.log("[UnitTest] model_registry (10 entries) + geometry_utils (PLY + triangulation + GLB 2.0) tests PASSED.");
 }
 
 async function main() {
@@ -171,6 +255,9 @@ async function main() {
       "LiteRT WebGPU",
       "downloadSkillBtn",
       "hfRepoInput",
+      "toggleRenderStyleBtn",
+      "exportGlbBtn",
+      "mMesh",
       '<link rel="alternate" type="text/markdown" href="./skills/solv3r-moge2-webgpu/SKILL.md"',
     ]) {
       assert(idxHtml.includes(marker), `index.html missing required marker: ${marker}`);

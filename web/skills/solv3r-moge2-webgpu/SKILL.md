@@ -14,7 +14,7 @@ compatibility: >-
   and at least 2 GB free RAM/VRAM.
 metadata:
   standard: "agentskills.io"
-  version: "2.0.0"
+  version: "2.1.0"
   author: "1kaiser"
   hf-repo: "1kaiser/solv3r-moge-depthpro2-webgpu"
   runtimes: "@litertjs/core@2.6.0, onnxruntime-web@1.21.0"
@@ -54,6 +54,7 @@ Automates 4-view client-side metric 3D reconstruction in a single WebGPU browser
 
 - **Exact `4:3` Center-Cropping:** Uploaded images with non-4:3 aspect ratios (e.g., portrait `3:4` mobile captures) are automatically center-cropped to `4:3` (`sw/sh === w/h` within `1e-3`) before scaling to `378x504` / `420x560` / `480x640`, preserving square-pixel pinhole geometry.
 - **Close-Range Stage A -> B -> C Alignment:** Unprojection retains near-field surfaces down to `MIN_DEPTH_M = 0.03` m, while Stage B Huber IRLS `Sim(3)` and Stage C `18x24` control-grid warping scale overlap neighborhoods cleanly down to `sceneSpan >= 0.15` m (`ovRad >= 0.035` m), supporting both close-range tabletop scenes and multi-meter architectural captures.
+- **UV-Textured Structured-Grid Triangulation & GLB Export (`v2.1.0`):** After Stage A -> B -> C alignment, each view's warped `480x640` metric grid (`stride=2`, `240x320`) is triangulated with 6-edge discontinuity pruning, camera-oriented smooth vertex normals, top-left glTF 2.0 UV coordinates (`TEXCOORD_0`), and embedded `4:3` cropped JPEG textures (`baseColorTexture`, no `COLOR_0`). Toggle between `Textured Mesh` and `Point Cloud` or download binary `.glb` / `.ply`.
 
 ## 3. URL Query Automation Parameters
 
@@ -82,19 +83,22 @@ Once `index.html` loads, AI browser agents can inspect and drive either backend 
 
 ```javascript
 // Static properties
-window.SOLV3R_AGENT_API.version   // "2.0.0"
+window.SOLV3R_AGENT_API.version   // "2.1.0"
 window.SOLV3R_AGENT_API.skillUrl  // "./skills/solv3r-moge2-webgpu/SKILL.md"
 
 // Async & sync methods
 await window.SOLV3R_AGENT_API.getCapabilities();
-// -> { webgpu, crossOriginIsolated, adapter, activeBackend, modelSource, hfRepo, activeMode: "moge2", viewMode }
+// -> { webgpu, crossOriginIsolated, adapter, activeBackend, modelSource, hfRepo, activeMode: "moge2", viewMode, renderStyle }
 
 window.SOLV3R_AGENT_API.setBackend("litert"); // "litert" | "onnx"
 window.SOLV3R_AGENT_API.setModelSource("hf", "1kaiser/solv3r-moge-depthpro2-webgpu");
 const report = await window.SOLV3R_AGENT_API.run({ backend: "litert" });
 window.SOLV3R_AGENT_API.setViewMode("moge"); // "moge" | "colmapMoge" | "mogeNormals" | "solv"
+window.SOLV3R_AGENT_API.setRenderStyle("mesh"); // "mesh" | "cloud"
 const current = window.SOLV3R_AGENT_API.getReport();
+// current.moge2 -> { ..., textured_mesh_vertices, textured_mesh_triangles, textured_glb_bytes }
 const plyBytes = window.SOLV3R_AGENT_API.exportPointCloudPly("moge"); // Uint8Array binary PLY
+const glbBytes = window.SOLV3R_AGENT_API.exportTexturedMeshGlb("moge"); // Uint8Array glTF 2.0 UV-textured GLB
 await window.SOLV3R_AGENT_API.clearModelCache();
 ```
 
