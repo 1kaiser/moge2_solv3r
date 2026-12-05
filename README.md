@@ -2,7 +2,7 @@
 
 Client-side 4-view metric 3D reconstruction powered by **Solv3R + MoGe-2 ViT-S** running directly in WebGPU browsers with dual interchangeable runtimes:
 
-- **Live Hosted App:** [https://1kaiser.github.io/solv3r-webgpu/](https://1kaiser.github.io/solv3r-webgpu/) ([Portfolio Index](https://1kaiser.github.io/))
+- **Live Hosted App:** [https://1kaiser.github.io/moge2_solv3r/](https://1kaiser.github.io/moge2_solv3r/) ([Portfolio Index](https://1kaiser.github.io/))
 - **Hugging Face Model Hub:** [https://huggingface.co/1kaiser/solv3r-moge-depthpro2-webgpu](https://huggingface.co/1kaiser/solv3r-moge-depthpro2-webgpu)
 - **Agent Skill (`agentskills.io`):** [`web/skills/solv3r-moge2-webgpu/SKILL.md`](./web/skills/solv3r-moge2-webgpu/SKILL.md)
 

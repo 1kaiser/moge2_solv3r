@@ -27,7 +27,7 @@ Automates 4-view client-side metric 3D reconstruction in a single WebGPU browser
 
 ## 1. Live Web Demo, Hugging Face Model Repository & Endpoints
 
-- **Live Hosted App (GitHub Pages):** `https://1kaiser.github.io/solv3r-webgpu/`
+- **Live Hosted App (GitHub Pages):** `https://1kaiser.github.io/moge2_solv3r/`
 - **Model Repo:** `https://huggingface.co/1kaiser/solv3r-moge-depthpro2-webgpu`
 - **Canonical Manifest:** `https://huggingface.co/1kaiser/solv3r-moge-depthpro2-webgpu/resolve/main/manifest.json`
 - **Downloadable Skill File:** `/skills/solv3r-moge2-webgpu/SKILL.md` (or `/SKILL.md?download=1` on local server)
@@ -71,7 +71,7 @@ Examples:
 
 ```text
 # Live Hosted Compact All-LiteRT WebGPU (164.22 MB total from HF)
-https://1kaiser.github.io/solv3r-webgpu/?autorun=1&backend=litert&modelSource=hf
+https://1kaiser.github.io/moge2_solv3r/?autorun=1&backend=litert&modelSource=hf
 
 # Local Dev ONNX FP16 Run
 http://127.0.0.1:8899/index.html?autorun=1&backend=onnx&modelSource=local
@@ -106,7 +106,7 @@ await window.SOLV3R_AGENT_API.clearModelCache();
 
 ```javascript
 await page.goto(
-  "https://1kaiser.github.io/solv3r-webgpu/?autorun=1&backend=litert&modelSource=hf",
+  "https://1kaiser.github.io/moge2_solv3r/?autorun=1&backend=litert&modelSource=hf",
   { waitUntil: "load" }
 );
 await page.waitForFunction(
